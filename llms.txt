@@ -28,3 +28,12 @@ Download `MTGA-Mac-CN-AutoUpdater-v*.zip` from Releases, unzip, and double-click
 ## Uninstall / Restore
 
 Double-click `一键卸载汉化.command` (or run `bash ./uninstall.sh`) to stop and remove `com.mtga.cn-autoupdater` and optionally restore the backed-up official game files.
+
+## Credits & Upstream Acknowledgements
+
+This project builds macOS automation and compatibility tooling on top of the MTGA Chinese localization community's work:
+- **晨曦之光**: Original author and long-time maintainer of the MTGA Chinese localization MOD and font assets.
+- **lieyanqzu**: Author of the Windows BepInEx MTGA localization MOD and `MtgaModUpdater`, powering the upstream translation update endpoint.
+- **雾谣@武汉云岭雀庄**: Cloud storage and CDN hosting contributor for translation package distribution.
+- **蝶翼的女橡柱**: Code contributor to the upstream localization MOD.
+- **Translators & Community Contributors**: 益姐, 龙群, 老对决群群友, NGA 群群友, and ParaTranz project members.

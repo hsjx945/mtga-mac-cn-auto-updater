@@ -81,3 +81,16 @@ A4：打开访达，按下快捷键 Command + Shift + G，前往：
       ~/Library/Application Support/MTGA_CN_AutoUpdater/updater.log
     以及后台服务日志：
       ~/Library/Application Support/MTGA_CN_AutoUpdater/launchd.log
+
+--------------------------------------------------------------------
+五、特别鸣谢（致谢前人汉化与社区贡献）
+--------------------------------------------------------------------
+本工具仅负责 macOS 端自动化部署、格式转换与字体兼容修复，所有核心中文
+译文与社区字体成果均来自 MTGA 中文社区各位前辈的长期无私奉献，特此致谢：
+
+- 晨曦之光：MTGA 汉化 MOD 原作者及长期维护者（汉化文本与字体核心基础）
+- lieyanqzu：Windows 端 BepInEx 汉化 MOD 及 MtgaModUpdater 更新器作者
+- 雾谣@武汉云岭雀庄：为汉化自动更新提供云存储与分发服务支持
+- 蝶翼的女橡柱：为上游汉化 MOD 做出代码贡献
+- 全体译者与社区成员：益姐、龙群、老对决群群友、NGA 群群友、ParaTranz
+  项目成员（长期负责卡牌与界面文本翻译润色）
