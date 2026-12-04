@@ -430,6 +430,21 @@ def codesign_app(gi: GameInstall) -> None:
     )
 
 
+def set_game_language_japanese() -> None:
+    """Set MTGA client language preference to ja-JP (where Simplified Chinese lives)."""
+    subprocess.run(
+        ["defaults", "write", "com.wizards.mtga", "ClientLanguage", "-string", "ja-JP"],
+        check=False,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["defaults", "write", "com.wizards.mtga", "HasDoneInitalLanguageSelect", "-int", "1"],
+        check=False,
+        capture_output=True,
+    )
+    log("已自动将游戏语言配置切换为日语栏（简体中文）")
+
+
 # ---------------------------------------------------------------------------
 # Manifest & SQLite inspection / injection
 # ---------------------------------------------------------------------------
@@ -740,6 +755,70 @@ def _unity_load(src: Path | bytes):
     return UnityPy.load(str(src) if isinstance(src, Path) else src)
 
 
+def _unity_str_bytes(text: bytes) -> bytes:
+    pad = (4 - (len(text) % 4)) % 4
+    return struct.pack("<I", len(text)) + text + (b"\x00" * pad)
+
+
+def _replace_unity_string(buf: bytes, old_bytes: bytes, new_bytes: bytes) -> bytes:
+    old_chunk = _unity_str_bytes(old_bytes)
+    new_chunk = _unity_str_bytes(new_bytes)
+    if old_chunk in buf:
+        return buf.replace(old_chunk, new_chunk, 1)
+    if _unity_str_bytes(new_bytes) in buf:
+        return buf
+    raise RuntimeError(f"未在字体对象中找到字符串 {old_bytes!r}")
+
+
+def _enable_dynamic_os(buf: bytes) -> bytes:
+    idx = -1
+    for render_mode in (4165, 4121):
+        pos = buf.find(struct.pack("<I", render_mode))
+        if pos != -1 and pos + 32 <= len(buf):
+            pop_mode = struct.unpack_from("<I", buf, pos + 24)[0]
+            if pop_mode in (1, 2):
+                idx = pos
+                break
+    if idx == -1:
+        raise RuntimeError("未找到 TMP_FontAsset m_AtlasRenderMode 标记")
+    out = bytearray(buf)
+    struct.pack_into("<I", out, idx + 24, 2)  # DynamicOS
+    struct.pack_into("<I", out, idx + 28, 1)  # m_IsMultiAtlasTexturesEnabled
+    return bytes(out)
+
+
+DYNAMIC_FALLBACK_SPECS: dict[str, list[tuple[bytes, bytes]]] = {
+    "Font_Default_JP_DynamicFallback": [(b"DFMaruGothic Std W3", b"Hiragino Sans GB W3")],
+    "Font_Title_JP_DynamicFallback": [(b"Motoya Aporo Std", b"Hiragino Sans GB")],
+    "Font_Default_DynamicFallback": [(b"Gotham Narrow", b"Hiragino Sans GB"), (b"Medium", b"W3")],
+    "Font_Title_DynamicFallback": [(b"Beleren2016", b"Hiragino Sans GB"), (b"Bold", b"W6")],
+}
+
+
+def patch_dynamic_fallbacks(env) -> int:
+    patched = 0
+    for obj in env.objects:
+        if obj.type.name != "MonoBehaviour":
+            continue
+        raw = obj.get_raw_data()
+        if len(raw) < 36:
+            continue
+        nlen = struct.unpack_from("<I", raw, 28)[0]
+        if nlen == 0 or nlen > 100 or 32 + nlen > len(raw):
+            continue
+        name = raw[32 : 32 + nlen].decode("utf-8", errors="ignore")
+        replacements = DYNAMIC_FALLBACK_SPECS.get(name)
+        if not replacements:
+            continue
+        buf = raw
+        for old_b, new_b in replacements:
+            buf = _replace_unity_string(buf, old_b, new_b)
+        buf = _enable_dynamic_os(buf)
+        obj.set_raw_data(buf)
+        patched += 1
+    return patched
+
+
 def apply_font_material_fixes(env) -> int:
     changed = 0
     for obj in env.objects:
@@ -876,6 +955,10 @@ def patch_font_bundle(official_bundle_path: Path, bundle_key: str, donor_dir: Pa
         target_obj.set_raw_data(blob)
         replaced += 1
 
+    if bundle_key == "fonts":
+        dyn_count = patch_dynamic_fallbacks(env)
+        if dyn_count < 4:
+            raise RuntimeError(f"{official_bundle_path.name} 中仅匹配到 {dyn_count}/4 个动态回退字体")
     if bundle_key in ("fonts", "material_settings"):
         apply_font_material_fixes(env)
 
@@ -927,6 +1010,30 @@ def patch_resources_assets(official_resources_path: Path, loc_map: dict[str, str
     out = env.file.save()
     _ = _unity_load(out)
     log(f"resources.assets 同步完成：LocLibraryData 更新 {loc_updated} 条，材质优化 {mat_fixed} 个")
+    return out
+
+
+def patch_sharedassets0(official_sharedassets0_path: Path) -> bytes:
+    env = _unity_load(official_sharedassets0_path)
+    dyn_count = patch_dynamic_fallbacks(env)
+    if dyn_count < 4:
+        raise RuntimeError(f"sharedassets0.assets 中仅匹配到 {dyn_count}/4 个动态回退字体")
+    glow_fixed = 0
+    for obj in env.objects:
+        if obj.type.name != "Material":
+            continue
+        mat = obj.read()
+        if getattr(mat, "m_Name", "") == "Font_Title Material":
+            props = mat.m_SavedProperties
+            props.m_Floats = [
+                (k, 0.0 if k in {"_GlowInner", "_GlowOuter", "_GlowPower", "_UnderlaySoftness"} else v)
+                for k, v in props.m_Floats
+            ]
+            mat.save()
+            glow_fixed += 1
+    out = env.file.save()
+    _ = _unity_load(out)
+    log(f"sharedassets0.assets 同步完成：已启用 {dyn_count} 个系统简体中文字体回退，材质优化 {glow_fixed} 个")
     return out
 
 
@@ -1021,6 +1128,9 @@ def current_target_files(gi: GameInstall) -> dict[str, Path]:
     res = gi.data_dir / "resources.assets"
     if res.is_file():
         files["resources"] = res
+    s0 = gi.data_dir / "sharedassets0.assets"
+    if s0.is_file():
+        files["sharedassets0"] = s0
     return files
 
 
@@ -1113,7 +1223,7 @@ def check_update_status(gi: GameInstall, check_remote: bool = True) -> dict:
         reasons.append(f"游戏已从 {state['game_version']} 更新至 {version}")
 
     recorded = state.get("patched_files", {})
-    for key in ("field_font", "material_settings", "fonts", "resources"):
+    for key in ("field_font", "material_settings", "fonts", "resources", "sharedassets0"):
         p = targets.get(key)
         if p is None:
             reasons.append(f"缺少游戏文件 {key}")
@@ -1177,7 +1287,7 @@ def _find_mac_pack_root(pack_dir: Path) -> Path:
 def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: bool, use_ui: bool) -> None:
     pack = _find_mac_pack_root(pack_dir)
     targets = current_target_files(gi)
-    required_keys = ("loc", "card", "field_font", "material_settings", "fonts", "resources")
+    required_keys = ("loc", "card", "field_font", "material_settings", "fonts", "resources", "sharedassets0")
     for k in required_keys:
         if k not in targets:
             raise SystemExit(f"游戏目录缺少 {k}，请先正常打开一次游戏让官方资源下载完整")
@@ -1212,6 +1322,10 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
                 raise RuntimeError(f"汉化包缺少字体文件：{targets[key].name}")
             hud.update(pct, "正在安装并优化中文字体包...", targets[key].name)
             env = _unity_load(src_bundle)
+            if key == "fonts":
+                dyn_count = patch_dynamic_fallbacks(env)
+                if dyn_count < 4:
+                    raise RuntimeError(f"{targets[key].name} 中仅匹配到 {dyn_count}/4 个动态回退字体")
             if key in ("fonts", "material_settings"):
                 apply_font_material_fixes(env)
             data = env.file.save(packer="none") if key in ("fonts", "material_settings") else src_bundle.read_bytes()
@@ -1220,15 +1334,17 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
                 data = forge_uncompressed(data, crc)
             atomic_write_bytes(targets[key], data)
 
-        hud.update(86, "正在应用字体阴影优化与界面资源...", "Data/resources.assets")
+        hud.update(86, "正在应用字体阴影优化与界面资源...", "Data/resources.assets & sharedassets0.assets")
         res_src = pack / "Data/resources.assets"
         if res_src.is_file():
             env_res = _unity_load(res_src)
             apply_font_material_fixes(env_res)
             atomic_write_bytes(targets["resources"], env_res.file.save())
+        atomic_write_bytes(targets["sharedassets0"], patch_sharedassets0(targets["sharedassets0"]))
 
-        hud.update(94, "正在重新签署应用签名...", "codesign MTGA.app")
+        hud.update(94, "正在重新签署应用签名与切换语言...", "codesign MTGA.app")
         codesign_app(gi)
+        set_game_language_japanese()
 
         remote_sha = None
         if record_remote_sha:
@@ -1275,9 +1391,14 @@ def _run_conversion_pipeline(
         atomic_write_bytes(targets[key], patched_bundle)
 
     if hud:
-        hud.update(89, "正在同步早期界面文本与字体材质...", "resources.assets")
+        hud.update(87, "正在同步早期界面文本与字体材质...", "resources.assets")
     patched_res = patch_resources_assets(targets["resources"], loc_map)
     atomic_write_bytes(targets["resources"], patched_res)
+
+    if hud:
+        hud.update(91, "正在修复系统简体中文动态字体回退...", "sharedassets0.assets")
+    patched_s0 = patch_sharedassets0(targets["sharedassets0"])
+    atomic_write_bytes(targets["sharedassets0"], patched_s0)
 
 
 def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) -> None:
@@ -1299,7 +1420,7 @@ def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) 
         stop_game()
 
         targets = current_target_files(gi)
-        for k in ("loc", "card", "field_font", "material_settings", "fonts", "resources"):
+        for k in ("loc", "card", "field_font", "material_settings", "fonts", "resources", "sharedassets0"):
             if k not in targets:
                 raise RuntimeError(
                     f"未找到完整的游戏资源（缺少 {k}）。请先启动一次《万智牌竞技场》完成官方资源下载后再试。"
@@ -1325,13 +1446,14 @@ def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) 
 
         _run_conversion_pipeline(zip_path, targets, DONOR_DIR, hud=hud)
 
-        hud.update(95, "正在签署 MTGA.app 应用签名...", "codesign --verify --strict")
+        hud.update(95, "正在签署 MTGA.app 并自动设置游戏语言...", "codesign & ClientLanguage=ja-JP")
         codesign_app(gi)
+        set_game_language_japanese()
 
         record_patched_state(gi, remote["sha256"], f"remote:{remote['sha256']}")
 
         if relaunch:
-            hud.update(98, "正在重新打开《万智牌竞技场》...", "首次汉化请在游戏设置中将语言选为日语（即显示简体中文）")
+            hud.update(98, "正在重新打开《万智牌竞技场》...", "已自动切换为简体中文显示，无需手动设置")
             launch_game(gi)
 
         hud.finish("汉化更新完成！", f"当前版本 {game_version(gi)} 已汉化就绪")
@@ -1468,6 +1590,13 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
         shutil.copy2(res_src, res_dst)
         targets["resources"] = res_dst
 
+        s0_src = official_dir / "sharedassets0.assets"
+        if not s0_src.is_file():
+            raise SystemExit("测试沙盒缺少 sharedassets0.assets")
+        s0_dst = sandbox / "sharedassets0.assets"
+        shutil.copy2(s0_src, s0_dst)
+        targets["sharedassets0"] = s0_dst
+
         remote = fetch_remote_manifest(timeout=10.0)
         if not remote:
             raise SystemExit("无法请求 https://package.lenitatis.com/version.json")
@@ -1509,9 +1638,27 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
                     loc_lib_cjk = len(CJK_RE.findall(txt))
                     break
         assert loc_lib_cjk > 10000, f"LocLibraryData CJK count too low: {loc_lib_cjk}"
+
+        for label, check_path in [("sharedassets0.assets", targets["sharedassets0"]), ("Fonts bundle", targets["fonts"])]:
+            env_chk = _unity_load(check_path)
+            found_dyn = 0
+            for obj in env_chk.objects:
+                if obj.type.name != "MonoBehaviour":
+                    continue
+                raw = obj.get_raw_data()
+                if len(raw) < 36:
+                    continue
+                nlen = struct.unpack_from("<I", raw, 28)[0]
+                if 0 < nlen < 100 and 32 + nlen <= len(raw):
+                    nm = raw[32 : 32 + nlen].decode("utf-8", errors="ignore")
+                    if nm in DYNAMIC_FALLBACK_SPECS:
+                        assert b"Hiragino Sans GB" in raw, f"{label} {nm} missing Hiragino Sans GB"
+                        found_dyn += 1
+            assert found_dyn == 4, f"{label} only had {found_dyn}/4 Hiragino fallbacks"
+
         print(
             f"PIPELINE TEST PASSED: remote_sha256={remote['sha256']}, "
-            f"card_f1_zh={f1_zh}/{f1_total}, loc_lib_cjk={loc_lib_cjk}, all 3 bundle CRCs verified."
+            f"card_f1_zh={f1_zh}/{f1_total}, loc_lib_cjk={loc_lib_cjk}, all 3 bundle CRCs + dynamic Chinese fallbacks verified."
         )
 
 
