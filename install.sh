@@ -59,6 +59,9 @@ mkdir -p "$ROOT/src" "$ROOT/font_donor" "$ROOT/backups" "$ROOT/cache"
 echo "[2/6] 部署汉化程序与中文字体母本..."
 cp "$SCRIPT_DIR/src/mtga_auto_cn.py" "$ROOT/mtga_auto_cn.py"
 cp "$SCRIPT_DIR/src/progress_ui.m" "$ROOT/src/progress_ui.m"
+if [[ -f "$SCRIPT_DIR/使用说明（先看这个）.txt" ]]; then
+  cp "$SCRIPT_DIR/使用说明（先看这个）.txt" "$ROOT/使用说明.txt"
+fi
 chmod +x "$ROOT/mtga_auto_cn.py"
 
 if [[ -f "$SCRIPT_DIR/assets/font_donor.tar.xz" ]]; then

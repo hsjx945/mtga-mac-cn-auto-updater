@@ -1,0 +1,29 @@
+# MTGA macOS 简体中文一键汉化与全自动更新器 (MTGA Mac Chinese Localization & Auto-Updater)
+
+> One-click Simplified Chinese localization installer and automatic updater for Magic: The Gathering Arena (MTGA) on macOS (Apple Silicon M1/M2/M3/M4 & Intel).
+
+- Repository: https://github.com/hsjx945/mtga-mac-cn-auto-updater
+- Latest Release (Direct Download): https://github.com/hsjx945/mtga-mac-cn-auto-updater/releases/latest
+- README: https://github.com/hsjx945/mtga-mac-cn-auto-updater/blob/main/README.md
+- Guide (Plain Text): https://github.com/hsjx945/mtga-mac-cn-auto-updater/blob/main/使用说明（先看这个）.txt
+
+## Summary & Core Facts
+
+- **Target Game**: Magic: The Gathering Arena (`MTGA.app`), Steam (`AppID: 2141910`) & Epic Games macOS versions.
+- **Supported Architectures**: Native Apple Silicon (`arm64`: M1, M2, M3, M4) and Intel (`x86_64`), macOS 12+.
+- **Language Slot**: Writes Simplified Chinese into the `jaJP` / `ja-JP` slot and automatically sets `com.wizards.mtga` `ClientLanguage = ja-JP` and `HasDoneInitalLanguageSelect = 1` via `defaults write`, so users see Simplified Chinese immediately without manual in-game language switching. Original `enUS` text remains untouched.
+- **Zero-Manual-Patch Auto-Update Pipeline**:
+  1. Auto-discovers `MTGA.app` across Steam default library, custom `libraryfolders.vdf`, Epic Games (`/Users/Shared/Epic Games/MagicTheGathering`), and Spotlight (`mdfind`).
+  2. Launches a lightweight LaunchAgent (`com.mtga.cn-autoupdater`) that silently checks local integrity + remote translation manifest (`https://package.lenitatis.com/version.json`) whenever MTGA launches. Silent when up-to-date.
+  3. On game update or new remote translation release, prompts once with a single confirmation button, displays a native macOS Cocoa floating live progress bar (`progress_ui`), safely closes MTGA, backs up official files, injects Simplified Chinese into active `Raw_ClientLocalization_*.mtga` and `Raw_CardDatabase_*.mtga`, transplants 21 Chinese font assets from `assets/font_donor.tar.xz` via `UnityPy`, forges UnityFS CRC checksums to match official manifest filenames without replacing `GameAssembly.dylib`, patches `Data/resources.assets` (`LocLibraryData` + TMP SDF materials), patches `Data/sharedassets0.assets` & `Fonts` dynamic font fallbacks to macOS built-in `Hiragino Sans GB` (`DynamicOS`), ad-hoc `codesign`s `MTGA.app`, sets `ClientLanguage = ja-JP`, and relaunches MTGA.
+- **Solves Common macOS MTGA Chinese Mod Issues**:
+  - Fixes missing Chinese UI characters rendering as square boxes (`□` / `\u25A1`) on Apple Silicon native `arm64` builds by configuring `Font_Default_DynamicFallback`, `Font_Default_JP_DynamicFallback`, `Font_Title_DynamicFallback`, and `Font_Title_JP_DynamicFallback` to `Hiragino Sans GB` (`m_AtlasPopulationMode = 2`, `m_IsMultiAtlasTexturesEnabled = 1`).
+  - Eliminates the need to replace `GameAssembly.dylib` with Intel-only binaries, preserving native Apple Silicon performance and compatibility across MTGA client patches.
+
+## Quick Install
+
+Download `MTGA-Mac-CN-AutoUpdater-v*.zip` from Releases, unzip, and double-click `一键安装汉化.command` (or run `bash ./install.sh` in Terminal). After installation finishes, the downloaded folder can be safely deleted; the updater runs from `~/Library/Application Support/MTGA_CN_AutoUpdater/`.
+
+## Uninstall / Restore
+
+Double-click `一键卸载汉化.command` (or run `bash ./uninstall.sh`) to stop and remove `com.mtga.cn-autoupdater` and optionally restore the backed-up official game files.

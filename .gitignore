@@ -8,3 +8,4 @@ backups/
 state.json
 progress_ui
 font_donor/
+dist/
