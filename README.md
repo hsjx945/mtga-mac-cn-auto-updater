@@ -39,7 +39,7 @@
 | --- | --- | --- |
 | **游戏更新后** | 直接失效变回外文，必须等群里发新版 Mac 包 | **自动检测官方新清单并实时转换适配**，无需等专版 Mac 包 |
 | **汉化文本来源** | 依赖人工不定期打包 | **自动对接在线汉化更新服务器**，第一时间同步最新牌面与活动文本 |
-| **Apple Silicon (`arm64`) & 字体渲染** | 部分补丁要求替换 Intel `GameAssembly.dylib` 或出现缺字/阴影重影 | **不替换 `GameAssembly.dylib`**；自动启用 `Hiragino Sans GB` 消灭方块字（`□`），并**清理 30 个界面预制体的文字阴影重影与橙色外发光块** |
+| **Apple Silicon (`arm64`) & 字体渲染** | 部分补丁要求替换 Intel `GameAssembly.dylib` 或出现缺字/阴影重影 | **不替换 `GameAssembly.dylib`**；自动启用 `Hiragino Sans GB` 消灭方块字（`□`），并**基于 Manifest 依赖图全量扫描清理全游戏字体材质的阴影重影与橙色外发光块** |
 | **切换游戏语言** | 需进游戏手动改日语 | **安装/更新时自动写入语言偏好**，打开游戏直接显示简体中文 |
 | **安装与更新体验** | 手动找 `Downloads/Raw`、`MTGA.app/Contents/Resources/Data` 覆盖 | **双击一次自动搜索目录**；后续更新带**原生 Cocoa 实时进度条**，全程无人值守 |
 | **安全性与还原** | 忘记备份就只能重新校验全部游戏 | 每次修改前**自动备份官方原文件**，失败自动回滚，支持一键还原 |
@@ -69,7 +69,7 @@
 1. **自动目录发现**：自动识别游戏根目录及对应的资源下载目录（Steam 为 `MTGA_Data/Downloads/`，Epic 为 `~/Library/Application Support/com.wizards.mtga/Downloads/`），并从最新 `Manifest*.mtga` 动态定位当前版本活跃的数据库和字体包文件名。
 2. **动态中文文本注入**：拉取在线汉化源内的 `Raw_ClientLocalization.mtga` 与 `Raw_CardDatabase.mtga` 简体中文数据，按 `Key` 与 `LocId` 注入到当前版本的官方 SQLite 数据库 `jaJP` 栏中，完整保留官方表结构与 `enUS` 英文原版数据。
 3. **跨版本中文字体移植与 CRC 修正**：通过 `UnityPy` 将 [assets/font_donor.tar.xz](./assets/font_donor.tar.xz) 中的 21 个核心中文字体资产移植至新版官方 `Bucket_Card.FieldFont_0`、`Bucket_Card.FontMaterialSettings_0` 与 `Fonts` 资源包中，并通过逆向计算 UnityFS CRC32 校验尾缀使输出文件与官方清单哈希完全一致，从而无需修改游戏二进制文件。
-4. **Apple Silicon 动态字体回退与材质溢出修复**：同步修改 `Data/resources.assets`（更新 `LocLibraryData`）、`Data/sharedassets0.assets` 及 `Fonts` 资源包中的 4 个 `DynamicFallback` 字体配置，将其指向 macOS 内置简体中文字体 `Hiragino Sans GB` 并开启 `DynamicOS` 多图集模式，彻底解决缺字显示 `□` 的问题；同时自动清理 `resources.assets`、`sharedassets0.assets`、`Fonts` 及 30 个核心界面预制体包（如 `VSScreenPrefab`、`HomePrefab` 等）的字体材质参数并重算 UnityFS CRC，消除玩家名字背后的汉字重影与 `VS` 标题橙色外发光块。
+4. **Apple Silicon 动态字体回退与全量材质溢出修复**：同步修改 `Data/resources.assets`（更新 `LocLibraryData`）、`Data/sharedassets0.assets` 及 `Fonts` 资源包中的 4 个 `DynamicFallback` 字体配置，将其指向 macOS 内置简体中文字体 `Hiragino Sans GB` 并开启 `DynamicOS` 多图集模式，彻底解决缺字显示 `□` 的问题；同时基于 `Manifest` 依赖关系图**全量扫描** `resources.assets`、`sharedassets0.assets`、`FieldFont_0`、`Fonts` 及所有依赖 TMP 字体的界面/对局/轮抽/商店/徽章/计时器资源包并清理外发光与阴影参数、重算 UnityFS CRC，彻底消除文字重影与橙色外发光块。
 5. **自动重签名与语言切换**：修改 `MTGA.app` 内部资产后自动执行 `codesign --force --sign -` 签名校验，并写入 `com.wizards.mtga` 偏好设置自动启用日语栏（简体中文）。
 
 ---

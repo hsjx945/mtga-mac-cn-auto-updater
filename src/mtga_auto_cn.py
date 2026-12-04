@@ -65,38 +65,7 @@ FONT_BUNDLE_KEYS = {
     "fonts": "Fonts_",
 }
 
-UI_FONT_PREFAB_PREFIXES = (
-    "Bucket_Prefab.AchievementsScreenPrefab_0_",
-    "Bucket_Prefab.AvatarSelectPanelPrefab_0_",
-    "Bucket_Prefab.BattlePassPurchasePrefab_0_",
-    "Bucket_Prefab.BoosterChamberV2Prefab_0_",
-    "Bucket_Prefab.CardBackSelectorPopupPrefab_0_",
-    "Bucket_Prefab.CardViewerPrefab_0_",
-    "Bucket_Prefab.EmoteSelectionScreenViewPrefab_0_",
-    "Bucket_Prefab.FactionalizedEventPagePrefab_0_",
-    "Bucket_Prefab.FlyingTextPrefab_0_",
-    "Bucket_Prefab.HomePageBillboardPrefab_0_",
-    "Bucket_Prefab.HomePrefab_0_",
-    "Bucket_Prefab.LearnToPlayPrefab_0_",
-    "Bucket_Prefab.LearnToPlayTableOfContentsPrefab_0_",
-    "Bucket_Prefab.PetPopUpV2Prefab_0_",
-    "Bucket_Prefab.PlayBladeV3Prefab_0_",
-    "Bucket_Prefab.PrizeWallPrefab_0_",
-    "Bucket_Prefab.ProfilePrefab_0_",
-    "Bucket_Prefab.RewardPrefabs_1_",
-    "Bucket_Prefab.RewardTrackPrefab_0_",
-    "Bucket_Prefab.SealedBoosterOpenV2Prefab_0_",
-    "Bucket_Prefab.SideboardInterfacePrefab_0_",
-    "Bucket_Prefab.SocialBladePrefab_0_",
-    "Bucket_Prefab.SpecializePopupPrefab_0_",
-    "Bucket_Prefab.StorePrefab_0_",
-    "Bucket_Prefab.TableDraftPrefab_0_",
-    "Bucket_Prefab.TitleSelectPanelPrefab_0_",
-    "Bucket_Prefab.VSScreenPrefab_0_",
-    "Bucket_Prefab.WrapperDeckBuilderPrefab_0_",
-    "Bucket_UI.DuelScene.ManaWheel.PoolPreviewResources_0_",
-    "Bucket_UI.DuelScene.ManaWheel.WedgeConfig_0_",
-)
+TMP_DEP_MARKERS = ("Fonts_", "FieldFont_0_", "FontMaterialSettings_0_", "Shader_TMP_SDF_")
 
 BLEED_ZERO_FLOATS = {
     "_GlowInner",
@@ -893,29 +862,70 @@ def apply_font_material_fixes(env) -> int:
     return changed
 
 
-def resolve_ui_prefab_bundles(downloads_dir: Path) -> list[Path]:
-    found: list[Path] = []
-    for prefix in UI_FONT_PREFAB_PREFIXES:
-        p = resolve_manifest_file(downloads_dir, "AssetBundle", prefix)
-        if p and p.is_file():
-            found.append(p)
-    return found
+def discover_tmp_font_bundles(downloads_dir: Path) -> list[Path]:
+    ab_dir = downloads_dir / "AssetBundle"
+    if not ab_dir.is_dir():
+        return []
+    manifests = sorted(downloads_dir.glob("Manifest_*.mtga"), key=lambda p: p.stat().st_size, reverse=True)
+    discovered: list[Path] = []
+    seen: set[str] = set()
+    core_prefixes = tuple(FONT_BUNDLE_KEYS.values())
+    if manifests:
+        try:
+            data = json.loads(manifests[0].read_text(encoding="utf-8", errors="replace"))
+            entries = data.get("Assets", data) if isinstance(data, dict) else data
+            if isinstance(entries, list):
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get("Name", "")
+                    if not name or not name.endswith(".mtga"):
+                        continue
+                    if name.startswith("Bucket_Card.Card_") or name.startswith(core_prefixes):
+                        continue
+                    deps = item.get("Dependencies") or []
+                    if any(any(marker in d for marker in TMP_DEP_MARKERS) for d in deps):
+                        p = ab_dir / name
+                        if p.is_file() and name not in seen:
+                            seen.add(name)
+                            discovered.append(p)
+        except (OSError, json.JSONDecodeError):
+            discovered = []
+
+    if not discovered:
+        for pat in ("Bucket_Prefab.*.mtga", "Bucket_UI.*.mtga", "Bucket_Ability.*.mtga"):
+            for p in sorted(ab_dir.glob(pat)):
+                if p.name not in seen and not p.name.startswith(core_prefixes):
+                    seen.add(p.name)
+                    discovered.append(p)
+    return sorted(discovered)
 
 
 def patch_ui_prefab_bundles(
     prefab_paths: list[Path],
+    backup_dir: Path | None = None,
+    records: list[tuple[Path, Path | None]] | None = None,
     progress_cb: Callable[[int, int, Path], None] | None = None,
-) -> tuple[int, int]:
-    bundles_patched = 0
+) -> list[Path]:
+    modified_paths: list[Path] = []
     materials_fixed = 0
     total = len(prefab_paths)
     for idx, p in enumerate(prefab_paths, 1):
         if progress_cb:
             progress_cb(idx, total, p)
-        env = _unity_load(p)
-        fixed = apply_font_material_fixes(env)
+        try:
+            env = _unity_load(p)
+            fixed = apply_font_material_fixes(env)
+        except Exception as exc:
+            log(f"跳过无法解析的预制体包 {p.name}：{exc}")
+            continue
         if fixed == 0:
             continue
+        if backup_dir is not None and records is not None:
+            bpath = backup_dir / p.name
+            if not bpath.exists():
+                shutil.copy2(p, bpath)
+            records.append((p, bpath))
         raw = env.file.save(packer="none")
         crc = expected_crc(p.name)
         if crc is not None:
@@ -924,10 +934,22 @@ def patch_ui_prefab_bundles(
                 raise RuntimeError(f"{p.name} CRC 校验失败")
         _ = _unity_load(raw)
         atomic_write_bytes(p, raw)
-        bundles_patched += 1
+        modified_paths.append(p)
         materials_fixed += fixed
-    log(f"界面预制体材质清理完成：处理 {bundles_patched}/{total} 个资源包，共优化 {materials_fixed} 个字体材质")
-    return bundles_patched, materials_fixed
+
+    if backup_dir is not None and records is not None:
+        paths_file = backup_dir / "backup_paths.json"
+        if paths_file.is_file():
+            try:
+                mapping = json.loads(paths_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                mapping = {}
+            for i, p in enumerate(modified_paths):
+                mapping[f"tmp_bundle_{i}"] = str(p)
+            paths_file.write_text(json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    log(f"全量界面字体材质清理完成：扫描 {total} 个依赖包，实际修复 {len(modified_paths)} 个资源包 / {materials_fixed} 个字体材质")
+    return modified_paths
 
 
 def build_font_donor(mac_pack_dir: Path, official_dir: Path, out_donor_dir: Path, tar_xz_out: Path | None = None) -> dict:
@@ -1036,8 +1058,7 @@ def patch_font_bundle(official_bundle_path: Path, bundle_key: str, donor_dir: Pa
         dyn_count = patch_dynamic_fallbacks(env)
         if dyn_count < 4:
             raise RuntimeError(f"{official_bundle_path.name} 中仅匹配到 {dyn_count}/4 个动态回退字体")
-    if bundle_key in ("fonts", "material_settings"):
-        apply_font_material_fixes(env)
+    apply_font_material_fixes(env)
 
     raw_bundle = env.file.save(packer="none")
     target_crc = expected_crc(official_bundle_path.name)
@@ -1240,20 +1261,27 @@ def rollback_records(records: list[tuple[Path, Path | None]], gi: GameInstall) -
             log(f"回滚后重签名失败：{exc}")
 
 
-def record_patched_state(gi: GameInstall, remote_sha256: str | None, source_desc: str) -> None:
+def record_patched_state(
+    gi: GameInstall,
+    remote_sha256: str | None,
+    source_desc: str,
+    modified_prefabs: list[Path] | None = None,
+) -> None:
     targets = current_target_files(gi)
     patched_hashes = {
         k: {"name": p.name, "sha256": file_sha256(p)}
         for k, p in targets.items()
         if p.is_file()
     }
-    prefabs = resolve_ui_prefab_bundles(gi.downloads_dir)
-    patched_prefabs = {
-        p.name.rsplit("_", 1)[0] + "_": {"name": p.name, "sha256": file_sha256(p)}
-        for p in prefabs
-        if p.is_file()
-    }
     state = load_state()
+    if modified_prefabs is not None:
+        patched_prefabs = {
+            p.name.rsplit("_", 1)[0] + "_": {"name": p.name, "sha256": file_sha256(p)}
+            for p in modified_prefabs
+            if p.is_file()
+        }
+    else:
+        patched_prefabs = state.get("patched_prefabs", {})
     state.update(
         {
             "game_dir": str(gi.game_dir),
@@ -1307,13 +1335,12 @@ def check_update_status(gi: GameInstall, check_remote: bool = True) -> dict:
 
     rec_prefabs = state.get("patched_prefabs", {})
     if not rec_prefabs:
-        reasons.append("尚未应用界面字体发光与阴影修复")
+        reasons.append("尚未应用全量界面字体发光与阴影修复")
     else:
-        for p in resolve_ui_prefab_bundles(gi.downloads_dir):
-            pref_key = p.name.rsplit("_", 1)[0] + "_"
-            rec = rec_prefabs.get(pref_key)
-            if not rec or rec.get("name") != p.name or rec.get("sha256") != file_sha256(p):
-                reasons.append(f"界面字体材质包 {p.name} 需要重新应用修复")
+        for pref_key, rec in rec_prefabs.items():
+            p = resolve_manifest_file(gi.downloads_dir, "AssetBundle", pref_key)
+            if p is None or rec.get("name") != p.name or rec.get("sha256") != file_sha256(p):
+                reasons.append(f"界面字体材质包 {rec.get('name', pref_key)} 已被更新或重置")
                 break
 
     remote = fetch_remote_manifest() if check_remote else None
@@ -1386,13 +1413,8 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
         hud.update(10, "正在安全退出游戏...", gi.app_path.name)
         stop_game()
 
-        prefab_paths = resolve_ui_prefab_bundles(gi.downloads_dir)
-        backup_map = dict(targets)
-        for i, pp in enumerate(prefab_paths):
-            backup_map[f"prefab_{i}"] = pp
-
         hud.update(22, "正在备份当前官方游戏文件...", "保留回滚副本以便随时还原")
-        _, records = backup_files(backup_map, f"before-mac-pack-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+        bdir, records = backup_files(targets, f"before-mac-pack-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
 
         hud.update(36, "正在安装简体中文文本库...", targets["loc"].name)
         if not sqlite_ok(raw_loc_src) or not sqlite_ok(raw_card_src):
@@ -1414,9 +1436,8 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
                 dyn_count = patch_dynamic_fallbacks(env)
                 if dyn_count < 4:
                     raise RuntimeError(f"{targets[key].name} 中仅匹配到 {dyn_count}/4 个动态回退字体")
-            if key in ("fonts", "material_settings"):
-                apply_font_material_fixes(env)
-            data = env.file.save(packer="none") if key in ("fonts", "material_settings") else src_bundle.read_bytes()
+            apply_font_material_fixes(env)
+            data = env.file.save(packer="none")
             crc = expected_crc(targets[key].name)
             if crc is not None:
                 data = forge_uncompressed(data, crc)
@@ -1430,11 +1451,14 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
             atomic_write_bytes(targets["resources"], env_res.file.save())
         atomic_write_bytes(targets["sharedassets0"], patch_sharedassets0(targets["sharedassets0"]))
 
-        patch_ui_prefab_bundles(
+        prefab_paths = discover_tmp_font_bundles(gi.downloads_dir)
+        modified_prefabs = patch_ui_prefab_bundles(
             prefab_paths,
+            backup_dir=bdir,
+            records=records,
             progress_cb=lambda idx, total, p: hud.update(
                 88 + (idx / max(total, 1)) * 6.0,
-                "正在清理界面字体阴影与外发光溢出...",
+                "正在全量扫描并清理界面/对局字体阴影...",
                 f"({idx}/{total}) {p.name}",
             ),
         )
@@ -1448,7 +1472,7 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
             rem = fetch_remote_manifest()
             if rem:
                 remote_sha = rem["sha256"]
-        record_patched_state(gi, remote_sha, f"mac-pack:{pack.name}")
+        record_patched_state(gi, remote_sha, f"mac-pack:{pack.name}", modified_prefabs=modified_prefabs)
         hud.finish("汉化包安装完成！", f"已成功汉化《万智牌竞技场》{game_version(gi)}")
     except BaseException as exc:
         if records:
@@ -1462,8 +1486,10 @@ def _run_conversion_pipeline(
     targets: dict[str, Path],
     donor_dir: Path,
     prefab_paths: list[Path] | None = None,
+    backup_dir: Path | None = None,
+    records: list[tuple[Path, Path | None]] | None = None,
     hud: ProgressReporter | None = None,
-) -> None:
+) -> list[Path]:
     """Apply remote Windows localization zip onto target macOS files."""
     if hud:
         hud.update(45, "正在读取汉化包内容...", zip_path.name)
@@ -1499,18 +1525,21 @@ def _run_conversion_pipeline(
     atomic_write_bytes(targets["sharedassets0"], patched_s0)
 
     if prefab_paths:
-        patch_ui_prefab_bundles(
+        return patch_ui_prefab_bundles(
             prefab_paths,
+            backup_dir=backup_dir,
+            records=records,
             progress_cb=(
                 lambda idx, total, p: hud.update(
                     90 + (idx / max(total, 1)) * 4.5,
-                    "正在清理界面字体阴影与外发光溢出...",
+                    "正在全量扫描并清理界面/对局字体阴影...",
                     f"({idx}/{total}) {p.name}",
                 )
             )
             if hud
             else None,
         )
+    return []
 
 
 def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) -> None:
@@ -1553,21 +1582,26 @@ def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) 
             progress_cb=lambda r, detail: hud.update(12 + r * 30.0, "正在下载最新汉化包...", detail),
         )
 
-        prefab_paths = resolve_ui_prefab_bundles(gi.downloads_dir)
-        backup_map = dict(targets)
-        for i, pp in enumerate(prefab_paths):
-            backup_map[f"prefab_{i}"] = pp
+        prefab_paths = discover_tmp_font_bundles(gi.downloads_dir)
 
         hud.update(50, "正在备份当前游戏文件...", "保证更新失败时可完整回滚")
-        _, records = backup_files(backup_map, f"auto-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+        bdir, records = backup_files(targets, f"auto-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
 
-        _run_conversion_pipeline(zip_path, targets, DONOR_DIR, prefab_paths=prefab_paths, hud=hud)
+        modified_prefabs = _run_conversion_pipeline(
+            zip_path,
+            targets,
+            DONOR_DIR,
+            prefab_paths=prefab_paths,
+            backup_dir=bdir,
+            records=records,
+            hud=hud,
+        )
 
         hud.update(95, "正在签署 MTGA.app 并自动设置游戏语言...", "codesign & ClientLanguage=ja-JP")
         codesign_app(gi)
         set_game_language_japanese()
 
-        record_patched_state(gi, remote["sha256"], f"remote:{remote['sha256']}")
+        record_patched_state(gi, remote["sha256"], f"remote:{remote['sha256']}", modified_prefabs=modified_prefabs)
 
         if relaunch:
             hud.update(98, "正在重新打开《万智牌竞技场》...", "已自动切换为简体中文显示，无需手动设置")
@@ -1715,11 +1749,16 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
         targets["sharedassets0"] = s0_dst
 
         prefab_dsts: list[Path] = []
-        vs_src = sorted(official_dir.glob("Bucket_Prefab.VSScreenPrefab_0_*.mtga"))
-        if vs_src:
-            vs_dst = sandbox / vs_src[0].name
-            shutil.copy2(vs_src[0], vs_dst)
-            prefab_dsts.append(vs_dst)
+        for pat in (
+            "Bucket_Prefab.VSScreenPrefab_0_*.mtga",
+            "Bucket_UI.TimerPrefabs_0_*.mtga",
+            "Bucket_Ability.BadgeView_0_*.mtga",
+        ):
+            hits = sorted(official_dir.glob(pat))
+            if hits:
+                dst = sandbox / hits[0].name
+                shutil.copy2(hits[0], dst)
+                prefab_dsts.append(dst)
 
         remote = fetch_remote_manifest(timeout=10.0)
         if not remote:
@@ -1786,11 +1825,15 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
             assert unity_crc(vp.read_bytes()) == crc, f"{vp.name} CRC mismatch"
             ev = _unity_load(vp)
             mats = {o.read().m_Name: dict(o.read().m_SavedProperties.m_Floats) for o in ev.objects if o.type.name == "Material"}
-            assert mats["Font_Title - GlowOrange"]["_GlowOuter"] == 0.0
-            assert mats["Font_Title - GlowOrange"]["_GlowPower"] == 0.0
-            u = mats["Font_Title_USERNAME - Drop Shadow"]
-            assert u["_TextureWidth"] == 2048.0 and u["_GradientScale"] == 5.0
-            assert u["_UnderlayOffsetX"] == 0.0 and u["_UnderlayOffsetY"] == 0.0
+            if "VSScreenPrefab" in vp.name:
+                assert mats["Font_Title - GlowOrange"]["_GlowOuter"] == 0.0
+                assert mats["Font_Title - GlowOrange"]["_GlowPower"] == 0.0
+                u = mats["Font_Title_USERNAME - Drop Shadow"]
+                assert u["_TextureWidth"] == 2048.0 and u["_GradientScale"] == 5.0
+                assert u["_UnderlayOffsetX"] == 0.0 and u["_UnderlayOffsetY"] == 0.0
+            elif "TimerPrefabs" in vp.name or "BadgeView" in vp.name:
+                g = mats["Font_Title - GlowOrange"]
+                assert g["_GlowOuter"] == 0.0 and g["_GlowPower"] == 0.0 and g["_TextureWidth"] == 2048.0
 
         print(
             f"PIPELINE TEST PASSED: remote_sha256={remote['sha256']}, "

@@ -28,7 +28,7 @@ https://github.com/hsjx945/mtga-mac-cn-auto-updater/releases/latest
    - 自动搜索本机游戏目录（Steam 默认库 / Steam 自定义库 / Epic Games / Spotlight）
    - 自动配置独立运行环境与中文字体母本
    - 自动下载最新简体中文文本并转换适配到 macOS 版本
-   - 自动修复 Apple Silicon (M1/M2/M3/M4) 界面中文方块缺字，以及对局画面文字重影、VS 外发光橙色方块等问题
+   - 自动修复 Apple Silicon (M1/M2/M3/M4) 界面中文方块缺字，以及全游戏界面/对局/徽章/计时器的文字重影和外发光橙色方块问题
    - 自动把游戏客户端语言切换为日语栏（简体中文），无需进游戏手动切换
    - 自动签署 MTGA.app 签名、注册后台自动更新监听，并自动打开游戏
 
