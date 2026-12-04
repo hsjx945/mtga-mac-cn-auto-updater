@@ -1,0 +1,1584 @@
+#!/usr/bin/env python3
+"""MTGA macOS 简体中文一键汉化与自动更新器。
+
+核心原理：
+1. 自动识别本机 Steam / Epic / 自定义目录中的 MTGA.app。
+2. 对接 Windows 汉化自动更新接口 (https://package.lenitatis.com/version.json)，
+   每次游戏启动时静默检查本地游戏版本/完整性与远端汉化版本；无更新时完全静默。
+3. 有更新时仅弹窗一次；确认后全程带原生进度条自动完成：
+   - 自动退出游戏 -> 下载并校验远端汉化包 -> 备份当前官方文件
+   - 将最新简体中文注入当前版本 Raw_ClientLocalization 与 Raw_CardDatabase
+   - 用 UnityPy 将归档的中文字体母本移植至当前版本的 3 个官方字体包，并修正 UnityFS CRC
+   - 同步更新 Data/resources.assets 中的 LocLibraryData 文本与字体阴影材质
+   - 重新 ad-hoc 签名 MTGA.app 并自动重启游戏
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import warnings
+import zipfile
+import zlib
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+warnings.filterwarnings("ignore", category=Warning, module="UnityPy")
+
+HOME = Path.home()
+ROOT = HOME / "Library/Application Support/MTGA_CN_AutoUpdater"
+VENV_PY = ROOT / "venv/bin/python"
+PROGRESS_UI = ROOT / "progress_ui"
+DONOR_DIR = ROOT / "font_donor"
+BACKUPS_DIR = ROOT / "backups"
+CACHE_DIR = ROOT / "cache"
+STATE_FILE = ROOT / "state.json"
+LOG_FILE = ROOT / "updater.log"
+LOCK_FILE = ROOT / "update.lock"
+
+REMOTE_VERSION_URL = "https://package.lenitatis.com/version.json"
+STEAM_APP_ID = "2141910"
+FALLBACK_UNITY_VERSION = "6000.3.14f1"
+
+KANA_RE = re.compile(r"[\u3040-\u30ff]")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+TAG_RE = re.compile(r"<[^>]+>")
+ENUS_CJK_LIMIT = 30
+
+FONT_BUNDLE_KEYS = {
+    "field_font": "Bucket_Card.FieldFont_0_",
+    "material_settings": "Bucket_Card.FontMaterialSettings_0_",
+    "fonts": "Fonts_",
+}
+
+SHADOW_CLEAN_TARGETS = {
+    "Font_Default_JP - Achievement",
+    "Font_Default_JP - Achievement_Popup",
+    "Font_Default_JP - Outline_Black",
+    "Font_Title_JP - Outline_Black",
+}
+FONT_VARIANTS = {
+    "Font_Default_JP - Unified_Challenges",
+}
+
+
+@dataclass
+class GameInstall:
+    game_dir: Path
+    app_path: Path
+    downloads_dir: Path
+    data_dir: Path
+    launcher: str  # "steam" or "epic" or "standalone"
+
+    @property
+    def raw_dir(self) -> Path:
+        return self.downloads_dir / "Raw"
+
+    @property
+    def bundle_dir(self) -> Path:
+        return self.downloads_dir / "AssetBundle"
+
+    @property
+    def plist_path(self) -> Path:
+        return self.app_path / "Contents/Info.plist"
+
+
+def log(msg: str) -> None:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    line = f"{datetime.now().isoformat(timespec='seconds')} {msg}"
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    print(msg, flush=True)
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+    return {}
+
+
+def save_state(state: dict) -> None:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def notify(text: str, title: str = "万智牌汉化") -> None:
+    subprocess.run(
+        ["osascript", "-e", f"display notification {json.dumps(text, ensure_ascii=False)} with title {json.dumps(title, ensure_ascii=False)}"],
+        check=False,
+        capture_output=True,
+    )
+
+
+class ProgressReporter:
+    """Streams live progress to native Cocoa progress_ui, with osascript/stdout fallback."""
+
+    def __init__(self, use_ui: bool = True) -> None:
+        self.proc: subprocess.Popen[bytes] | None = None
+        if use_ui and PROGRESS_UI.exists() and os.access(PROGRESS_UI, os.X_OK):
+            try:
+                self.proc = subprocess.Popen(
+                    [str(PROGRESS_UI)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                self.proc = None
+
+    def _send(self, payload: dict) -> None:
+        if self.proc and self.proc.stdin and self.proc.poll() is None:
+            try:
+                line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+                self.proc.stdin.write(line)
+                self.proc.stdin.flush()
+            except OSError:
+                pass
+
+    def update(self, percent: float, title: str, detail: str = "", indeterminate: bool = False) -> None:
+        log(f"[{percent:5.1f}%] {title}" + (f" - {detail}" if detail else ""))
+        self._send(
+            {
+                "percent": float(percent),
+                "title": title,
+                "detail": detail,
+                "indeterminate": indeterminate,
+                "done": False,
+                "error": False,
+            }
+        )
+
+    def finish(self, title: str, detail: str = "") -> None:
+        log(f"[100.0%] {title}" + (f" - {detail}" if detail else ""))
+        self._send(
+            {
+                "percent": 100.0,
+                "title": title,
+                "detail": detail,
+                "indeterminate": False,
+                "done": True,
+                "error": False,
+            }
+        )
+        if self.proc:
+            if self.proc.stdin:
+                try:
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+
+    def fail(self, title: str, detail: str) -> None:
+        log(f"[ERROR] {title}: {detail}")
+        if self.proc and self.proc.poll() is None:
+            self._send(
+                {
+                    "percent": 0.0,
+                    "title": title,
+                    "detail": detail,
+                    "indeterminate": False,
+                    "done": False,
+                    "error": True,
+                }
+            )
+            if self.proc.stdin:
+                try:
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
+        else:
+            subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    f'display dialog {json.dumps(title + "\n\n" + detail, ensure_ascii=False)} buttons {{"好"}} default button "好" with icon caution with title "万智牌汉化"',
+                ],
+                check=False,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Game discovery & process management
+# ---------------------------------------------------------------------------
+
+
+def _build_game_install(game_dir: Path) -> GameInstall | None:
+    app_path = game_dir / "MTGA.app"
+    if not (app_path / "Contents/Info.plist").is_file():
+        return None
+    data_dir = app_path / "Contents/Resources/Data"
+    if not data_dir.is_dir():
+        return None
+    steam_dl = game_dir / "MTGA_Data/Downloads"
+    epic_dl = HOME / "Library/Application Support/com.wizards.mtga/Downloads"
+    if steam_dl.is_dir():
+        return GameInstall(game_dir, app_path, steam_dl, data_dir, "steam")
+    if epic_dl.is_dir():
+        return GameInstall(game_dir, app_path, epic_dl, data_dir, "epic")
+    # Freshly installed Steam game before Downloads created? Still check Steam parent
+    if "steamapps" in game_dir.parts:
+        return GameInstall(game_dir, app_path, steam_dl, data_dir, "steam")
+    return GameInstall(game_dir, app_path, epic_dl, data_dir, "epic")
+
+
+def detect_game_installations() -> list[GameInstall]:
+    candidates: list[Path] = []
+    state = load_state()
+    if state.get("game_dir"):
+        candidates.append(Path(state["game_dir"]))
+
+    # 1. Steam default + custom libraryfolders.vdf
+    steam_root = HOME / "Library/Application Support/Steam"
+    steam_libs = [steam_root]
+    vdf = steam_root / "steamapps/libraryfolders.vdf"
+    if vdf.is_file():
+        for m in re.findall(r'"path"\s+"([^"]+)"', vdf.read_text(encoding="utf-8", errors="replace")):
+            steam_libs.append(Path(m.replace("\\\\", "\\")))
+    for lib in steam_libs:
+        candidates.append(lib / "steamapps/common/MTGA")
+
+    # 2. Epic Games / standard paths
+    candidates.extend(
+        [
+            Path("/Users/Shared/Epic Games/MagicTheGathering"),
+            Path("/Applications/MTGA"),
+            HOME / "Applications/MTGA",
+        ]
+    )
+
+    # 3. Spotlight fallback
+    try:
+        out = subprocess.check_output(
+            ["mdfind", "kMDItemFSName == 'MTGA.app'"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        for line in out.splitlines():
+            p = Path(line.strip())
+            s = str(p)
+            if any(skip in s for skip in ("/.Trash/", "/Downloads/", "/MTGA_CN_", "/backups/", "/pre_repair", "/work/")):
+                continue
+            if p.name == "MTGA.app":
+                candidates.append(p.parent)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    found: list[GameInstall] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        gi = _build_game_install(resolved)
+        if gi is not None:
+            found.append(gi)
+    return found
+
+
+def resolve_game(game_dir_arg: str | None = None, interactive: bool = True) -> GameInstall:
+    if game_dir_arg:
+        gi = _build_game_install(Path(game_dir_arg).expanduser().resolve())
+        if gi is None:
+            raise SystemExit(f"指定目录中未找到有效的 MTGA.app：{game_dir_arg}")
+        return gi
+    found = detect_game_installations()
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        if not interactive:
+            raise SystemExit("未自动检测到《万智牌竞技场》安装目录。")
+        res = subprocess.run(
+            ["osascript", "-e", 'POSIX path of (choose folder with prompt "未自动找到《万智牌竞技场》，请选择 MTGA 游戏文件夹")'],
+            text=True,
+            capture_output=True,
+        )
+        chosen = (res.stdout or "").strip()
+        if not chosen:
+            raise SystemExit("未选择游戏目录")
+        p = Path(chosen)
+        if p.name == "MTGA.app":
+            p = p.parent
+        gi = _build_game_install(p)
+        if gi is None:
+            raise SystemExit(f"所选文件夹中没有 MTGA.app：{chosen}")
+        return gi
+    # Multiple found: prefer the one recorded in state or Steam
+    state_dir = load_state().get("game_dir")
+    for gi in found:
+        if state_dir and str(gi.game_dir) == state_dir:
+            return gi
+    if not interactive:
+        return found[0]
+    names = [str(gi.game_dir) for gi in found]
+    script = (
+        "set choice to choose from list "
+        + json.dumps(names, ensure_ascii=False)
+        + ' with prompt "检测到多个《万智牌竞技场》目录，请选择一个" with title "万智牌汉化"\n'
+        'if choice is false then return ""\nreturn item 1 of choice\n'
+    )
+    chosen = subprocess.check_output(["osascript", "-e", script], text=True).strip()
+    if not chosen:
+        raise SystemExit("未选择游戏目录")
+    gi = _build_game_install(Path(chosen))
+    assert gi is not None
+    return gi
+
+
+def game_version(gi: GameInstall) -> str:
+    return subprocess.check_output(
+        ["defaults", "read", str(gi.plist_path), "CFBundleShortVersionString"],
+        text=True,
+    ).strip()
+
+
+def mtga_pids() -> set[int]:
+    out = subprocess.run(
+        ["pgrep", "-f", "MTGA.app/Contents/MacOS/MTGA"],
+        text=True,
+        capture_output=True,
+    )
+    return {int(tok) for tok in (out.stdout or "").split() if tok.isdigit()}
+
+
+def stop_game() -> None:
+    if not mtga_pids():
+        return
+    subprocess.run(
+        ["osascript", "-e", 'tell application "MTGA" to quit'],
+        check=False,
+        capture_output=True,
+    )
+    for _ in range(25):
+        if not mtga_pids():
+            return
+        time.sleep(0.3)
+    for pid in mtga_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(15):
+        if not mtga_pids():
+            return
+        time.sleep(0.3)
+    for pid in mtga_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    time.sleep(0.5)
+
+
+def launch_game(gi: GameInstall) -> None:
+    if gi.launcher == "steam":
+        subprocess.run(["open", f"steam://rungameid/{STEAM_APP_ID}"], check=False)
+    else:
+        subprocess.run(["open", str(gi.app_path)], check=False)
+
+
+def codesign_app(gi: GameInstall) -> None:
+    subprocess.check_call(
+        ["codesign", "--force", "--sign", "-", "--timestamp=none", str(gi.app_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.check_call(
+        ["codesign", "--verify", "--strict", str(gi.app_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Manifest & SQLite inspection / injection
+# ---------------------------------------------------------------------------
+
+
+def manifest_matches(downloads_dir: Path, prefix: str) -> list[str]:
+    pattern = re.compile(rf"{re.escape(prefix)}[0-9a-fA-F\-]+\.mtga")
+    found: list[str] = []
+    for manifest in sorted(downloads_dir.glob("Manifest*.mtga")):
+        try:
+            text = manifest.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for name in pattern.findall(text):
+            if name not in found:
+                found.append(name)
+    return found
+
+
+def resolve_manifest_file(downloads_dir: Path, subdir: str, prefix: str) -> Path | None:
+    folder = downloads_dir / subdir
+    if not folder.is_dir():
+        return None
+    named = [folder / n for n in manifest_matches(downloads_dir, prefix) if (folder / n).is_file()]
+    if len(named) == 1:
+        return named[0]
+    if len(named) > 1:
+        return max(named, key=lambda p: p.stat().st_mtime)
+    files = sorted(folder.glob(f"{prefix}*.mtga"))
+    if len(files) == 1:
+        return files[0]
+    if files:
+        return max(files, key=lambda p: p.stat().st_mtime)
+    return None
+
+
+def connect_ro(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+
+
+def sqlite_ok(path: Path) -> bool:
+    con = connect_ro(path)
+    try:
+        row = con.execute("PRAGMA quick_check").fetchone()
+        return bool(row) and row[0] == "ok"
+    finally:
+        con.close()
+
+
+def script_sample(path: Path) -> tuple[int, int]:
+    con = connect_ro(path)
+    try:
+        rows = con.execute(
+            "SELECT jaJP FROM Loc WHERE jaJP IS NOT NULL AND length(jaJP) > 20 LIMIT 500"
+        ).fetchall()
+    finally:
+        con.close()
+    kana = cjk = 0
+    for (text,) in rows:
+        kana += len(KANA_RE.findall(text or ""))
+        cjk += len(CJK_RE.findall(text or ""))
+    return kana, cjk
+
+
+def enus_cjk_rows(path: Path) -> int:
+    con = connect_ro(path)
+    try:
+        rows = con.execute("SELECT enUS FROM Loc WHERE enUS IS NOT NULL").fetchall()
+    finally:
+        con.close()
+    return sum(1 for (en,) in rows if en and CJK_RE.search(en))
+
+
+def looks_chinese(path: Path) -> bool:
+    kana, cjk = script_sample(path)
+    if cjk < 1000:
+        return False
+    return kana / (kana + cjk) < 0.02
+
+
+def is_chinese_text(text: str | None) -> bool:
+    if not text or not CJK_RE.search(text):
+        return False
+    kana = len(KANA_RE.findall(text))
+    cjk = len(CJK_RE.findall(text))
+    return cjk > 0 and kana / (kana + cjk) < 0.05
+
+
+def _open_sqlite_bytes(blob: bytes) -> tuple[sqlite3.Connection, Path | None]:
+    con = sqlite3.connect(":memory:")
+    if hasattr(con, "deserialize"):
+        try:
+            con.deserialize(blob)
+            return con, None
+        except sqlite3.Error:
+            pass
+    con.close()
+    fd, tmp_name = tempfile.mkstemp(suffix=".mtga")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    tmp_path.write_bytes(blob)
+    return connect_ro(tmp_path), tmp_path
+
+
+def inject_localization_db(win_loc_bytes: bytes, target_loc_path: Path) -> tuple[int, dict[str, str]]:
+    src, tmp_path = _open_sqlite_bytes(win_loc_bytes)
+    dst = sqlite3.connect(target_loc_path)
+    try:
+        zh_map: dict[str, str] = {}
+        for key, zh in src.execute("SELECT Key, jaJP FROM Loc WHERE jaJP IS NOT NULL AND jaJP != ''"):
+            if is_chinese_text(zh):
+                zh_map[key] = zh
+        updates = [(zh, key) for key, zh in zh_map.items()]
+        dst.executemany("UPDATE Loc SET jaJP=? WHERE Key=?", updates)
+        changed = dst.total_changes
+        dst.commit()
+    finally:
+        dst.close()
+        src.close()
+        if tmp_path and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    if not sqlite_ok(target_loc_path):
+        raise RuntimeError(f"注入后 {target_loc_path.name} SQLite 完整性校验失败")
+    return changed, zh_map
+
+
+def inject_card_db(win_card_bytes: bytes, target_card_path: Path) -> int:
+    src, tmp_path = _open_sqlite_bytes(win_card_bytes)
+    dst = sqlite3.connect(target_card_path)
+    try:
+        rows = src.execute(
+            "SELECT LocId, Loc FROM Localizations_jaJP WHERE Formatted=1 AND Loc IS NOT NULL AND Loc != ''"
+        ).fetchall()
+        f1_updates: list[tuple[str, int]] = []
+        plain_updates: list[tuple[str, int]] = []
+        for loc_id, zh in rows:
+            if not zh or zh.startswith("#"):
+                continue
+            f1_updates.append((zh, loc_id))
+            plain = TAG_RE.sub("", zh)
+            plain_updates.append((plain, loc_id))
+
+        dst.executemany(
+            "UPDATE Localizations_jaJP SET Loc=? WHERE LocId=? AND Formatted=1",
+            f1_updates,
+        )
+        dst.executemany(
+            "UPDATE Localizations_jaJP SET Loc=? WHERE LocId=? AND Formatted IN (0, 2, 3)",
+            plain_updates,
+        )
+        changed = dst.total_changes
+        dst.commit()
+    finally:
+        dst.close()
+        src.close()
+        if tmp_path and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    if not sqlite_ok(target_card_path):
+        raise RuntimeError(f"注入后 {target_card_path.name} SQLite 完整性校验失败")
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# UnityFS CRC forging & UnityPy asset patching
+# ---------------------------------------------------------------------------
+
+
+def expected_crc(name: str) -> int | None:
+    m = re.search(r"_([0-9a-fA-F]{8})-", name)
+    return int(m.group(1), 16) if m else None
+
+
+def _align16(n: int) -> int:
+    return (n + 15) & ~15
+
+
+def _file_size_off(data: bytes) -> int:
+    i = data.index(b"\x00", 12) + 1
+    i = data.index(b"\x00", i) + 1
+    return i
+
+
+def parse_unityfs(data: bytes) -> dict:
+    if data[:8] != b"UnityFS\x00":
+        raise RuntimeError("不是有效的 UnityFS 文件")
+    version = struct.unpack_from(">I", data, 8)[0]
+    i = _file_size_off(data)
+    file_size, ci, ui, flags = struct.unpack_from(">QIII", data, i)
+    header_end = i + 20
+    comp = flags & 0x3F
+    info_off = _align16(header_end) if version >= 7 else header_end
+    raw = data[info_off : info_off + ci]
+    if comp == 0:
+        info = raw
+    elif comp in (2, 3):
+        import lz4.block
+
+        info = lz4.block.decompress(raw, uncompressed_size=ui)
+    else:
+        raise RuntimeError(f"不支持的 UnityFS header 压缩类型：{comp}")
+    p = 16
+    bcount = struct.unpack_from(">I", info, p)[0]
+    p += 4
+    blocks = []
+    fields = []
+    for _ in range(bcount):
+        fields.append(info_off + p if comp == 0 else None)
+        usize, csize, bflags = struct.unpack_from(">IIH", info, p)
+        p += 10
+        blocks.append((usize, csize, bflags))
+    return {"version": version, "flags": flags, "file_size": file_size, "blocks": blocks, "fields": fields, "ci": ci}
+
+
+def unity_crc(data: bytes) -> int:
+    h = parse_unityfs(data)
+    header_end = _file_size_off(data) + 20
+    start = _align16(header_end) if h["version"] >= 7 else header_end
+    cursor = start + h["ci"]
+    if h["flags"] & 0x200:
+        cursor = _align16(cursor)
+    parts = []
+    for usize, csize, bflags in h["blocks"]:
+        chunk = data[cursor : cursor + csize]
+        kind = bflags & 0x3F
+        if kind == 0:
+            dec = chunk
+        elif kind in (2, 3):
+            import lz4.block
+
+            dec = lz4.block.decompress(chunk, uncompressed_size=usize)
+        else:
+            raise RuntimeError(f"不支持的块压缩类型：{kind}")
+        parts.append(dec)
+        cursor += csize
+    return zlib.crc32(b"".join(parts)) & 0xFFFFFFFF
+
+
+def _forge_suffix(blob: bytes, target: int) -> bytes:
+    poly = 0xEDB88320
+    crc_table = []
+    for n in range(256):
+        c = n
+        for _ in range(8):
+            c = (c >> 1) ^ poly if c & 1 else c >> 1
+        crc_table.append(c & 0xFFFFFFFF)
+
+    def step(crc: int, b: int) -> int:
+        return (crc_table[(crc ^ b) & 0xFF] ^ (crc >> 8)) & 0xFFFFFFFF
+
+    def inv_step(crc_out: int, b: int) -> int:
+        for low in range(256):
+            idx = low ^ b
+            x = (crc_out ^ crc_table[idx]) & 0xFFFFFFFF
+            if x & 0xFF000000:
+                continue
+            return ((x << 8) | low) & 0xFFFFFFFF
+        raise RuntimeError("CRC 逆向求解失败")
+
+    reg = (zlib.crc32(blob) & 0xFFFFFFFF) ^ 0xFFFFFFFF
+    want = (target & 0xFFFFFFFF) ^ 0xFFFFFFFF
+    fwd = {}
+    for b0 in range(256):
+        c1 = step(reg, b0)
+        for b1 in range(256):
+            fwd[step(c1, b1)] = (b0, b1)
+    for b2 in range(256):
+        for b3 in range(256):
+            mid = inv_step(inv_step(want, b3), b2)
+            hit = fwd.get(mid)
+            if hit is not None:
+                suffix = bytes((hit[0], hit[1], b2, b3))
+                if (zlib.crc32(blob + suffix) & 0xFFFFFFFF) == (target & 0xFFFFFFFF):
+                    return suffix
+    raise RuntimeError("未能找到匹配的 CRC 校验尾缀")
+
+
+def forge_uncompressed(data: bytes, target: int) -> bytes:
+    if unity_crc(data) == target:
+        return data
+    h = parse_unityfs(data)
+    if len(h["blocks"]) != 1 or h["fields"][0] is None:
+        raise RuntimeError("仅支持单块未压缩 UnityFS 修正 CRC")
+    usize, csize, bflags = h["blocks"][0]
+    if (bflags & 0x3F) != 0 or usize != csize:
+        raise RuntimeError("字体包不是单块未压缩格式")
+    header_end = _file_size_off(data) + 20
+    start = _align16(header_end) if h["version"] >= 7 else header_end
+    cursor = start + h["ci"]
+    if h["flags"] & 0x200:
+        cursor = _align16(cursor)
+    blob = data[cursor : cursor + usize]
+    suffix = _forge_suffix(blob, target)
+    out = bytearray(data)
+    struct.pack_into(">II", out, h["fields"][0], usize + 4, csize + 4)
+    struct.pack_into(">Q", out, _file_size_off(data), len(data) + 4)
+    out.extend(suffix)
+    got = unity_crc(bytes(out))
+    if got != target:
+        raise RuntimeError(f"CRC 修正校验不一致：{got:08x} != {target:08x}")
+    return bytes(out)
+
+
+def _unity_load(src: Path | bytes):
+    import UnityPy
+    from UnityPy import config
+
+    config.FALLBACK_UNITY_VERSION = FALLBACK_UNITY_VERSION
+    return UnityPy.load(str(src) if isinstance(src, Path) else src)
+
+
+def apply_font_material_fixes(env) -> int:
+    changed = 0
+    for obj in env.objects:
+        if obj.type.name != "Material":
+            continue
+        mat = obj.read()
+        name = getattr(mat, "m_Name", "")
+        recalc = name.startswith(("Font_Default - ", "Font_Title - ")) or name in (SHADOW_CLEAN_TARGETS | FONT_VARIANTS)
+        if not recalc:
+            continue
+        props = mat.m_SavedProperties
+        clean_shadow = name in SHADOW_CLEAN_TARGETS or name.endswith("Outline_Black")
+        new_floats = []
+        for k, v in props.m_Floats:
+            if clean_shadow and k in {"_OutlineWidth", "_UnderlayDilate", "_UnderlayOffsetX", "_UnderlayOffsetY", "_UnderlaySoftness"}:
+                new_floats.append((k, 0.0))
+            elif k == "_GradientScale":
+                new_floats.append((k, 5.0))
+            elif k in {"_TextureWidth", "_TextureHeight"}:
+                new_floats.append((k, 2048.0))
+            elif k in {"_ScaleRatioA", "_ScaleRatioB", "_ScaleRatioC"}:
+                new_floats.append((k, 1.0))
+            else:
+                new_floats.append((k, v))
+        props.m_Floats = new_floats
+        if clean_shadow:
+            for k, color in props.m_Colors:
+                if k == "_UnderlayColor":
+                    color.a = 0.0
+        mat.save()
+        changed += 1
+    return changed
+
+
+def build_font_donor(mac_pack_dir: Path, official_dir: Path, out_donor_dir: Path, tar_xz_out: Path | None = None) -> dict:
+    pack_bundles = mac_pack_dir / "AssetBundle"
+    if not pack_bundles.is_dir():
+        raise SystemExit(f"找不到汉化包 AssetBundle 目录：{pack_bundles}")
+
+    out_donor_dir.mkdir(parents=True, exist_ok=True)
+    blobs_dir = out_donor_dir / "blobs"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest_entries = []
+    for key, prefix in FONT_BUNDLE_KEYS.items():
+        mod_matches = sorted(pack_bundles.glob(f"{prefix}*.mtga"))
+        off_matches = sorted(official_dir.glob(f"{prefix}*.mtga"))
+        if not mod_matches or not off_matches:
+            raise SystemExit(f"缺少 {prefix} 对比文件（mod={len(mod_matches)}, off={len(off_matches)}）")
+        env_mod = _unity_load(mod_matches[0])
+        env_off = _unity_load(off_matches[0])
+        off_hashes = {o.path_id: hashlib.sha256(o.get_raw_data()).hexdigest() for o in env_off.objects}
+
+        count = 0
+        for obj in env_mod.objects:
+            raw = obj.get_raw_data()
+            h = hashlib.sha256(raw).hexdigest()
+            if off_hashes.get(obj.path_id) == h:
+                continue
+            name = ""
+            try:
+                name = getattr(obj.read(), "m_Name", "")
+            except Exception:
+                pass
+            blob_rel = f"blobs/{h}.bin"
+            blob_path = out_donor_dir / blob_rel
+            if not blob_path.exists():
+                blob_path.write_bytes(raw)
+            manifest_entries.append(
+                {
+                    "bundle_key": key,
+                    "path_id": obj.path_id,
+                    "type": obj.type.name,
+                    "name": name,
+                    "size": len(raw),
+                    "sha256": h,
+                    "blob": blob_rel,
+                }
+            )
+            count += 1
+        log(f"字体母本提取 [{key}]：{count} 个变更对象")
+
+    manifest = {
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "object_count": len(manifest_entries),
+        "entries": manifest_entries,
+    }
+    (out_donor_dir / "donor_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    if tar_xz_out is not None:
+        tar_xz_out.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tar_xz_out, "w:xz", preset=6) as tf:
+            tf.add(out_donor_dir / "donor_manifest.json", arcname="donor_manifest.json")
+            for item in sorted(blobs_dir.glob("*.bin")):
+                tf.add(item, arcname=f"blobs/{item.name}")
+        log(f"已生成压缩母本归档：{tar_xz_out} ({tar_xz_out.stat().st_size / 1024 / 1024:.2f} MB)")
+
+    return manifest
+
+
+def patch_font_bundle(official_bundle_path: Path, bundle_key: str, donor_dir: Path = DONOR_DIR) -> bytes:
+    manifest_path = donor_dir / "donor_manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(f"找不到字体母本清单：{manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries = [e for e in manifest["entries"] if e["bundle_key"] == bundle_key]
+    if not entries:
+        raise RuntimeError(f"字体母本中没有 {bundle_key} 的条目")
+
+    env = _unity_load(official_bundle_path)
+    by_pid = {o.path_id: o for o in env.objects}
+    by_type_name: dict[tuple[str, str], list] = {}
+    for o in env.objects:
+        if o.type.name in ("Texture2D", "Material", "MonoBehaviour", "Font"):
+            try:
+                nm = getattr(o.read(), "m_Name", "")
+            except Exception:
+                nm = ""
+            by_type_name.setdefault((o.type.name, nm), []).append(o)
+
+    replaced = 0
+    for entry in entries:
+        blob = (donor_dir / entry["blob"]).read_bytes()
+        target_obj = by_pid.get(entry["path_id"])
+        if target_obj is None or target_obj.type.name != entry["type"]:
+            cands = by_type_name.get((entry["type"], entry["name"]), [])
+            if len(cands) != 1:
+                raise RuntimeError(
+                    f"无法唯一匹配字体对象 {bundle_key} pid={entry['path_id']} {entry['type']}:{entry['name']!r}"
+                )
+            target_obj = cands[0]
+        target_obj.set_raw_data(blob)
+        replaced += 1
+
+    if bundle_key in ("fonts", "material_settings"):
+        apply_font_material_fixes(env)
+
+    raw_bundle = env.file.save(packer="none")
+    target_crc = expected_crc(official_bundle_path.name)
+    if target_crc is not None:
+        raw_bundle = forge_uncompressed(raw_bundle, target_crc)
+        if unity_crc(raw_bundle) != target_crc:
+            raise RuntimeError(f"{official_bundle_path.name} CRC 校验失败")
+    # Verify saved bundle loads cleanly
+    _ = _unity_load(raw_bundle)
+    log(f"字体包移植完成 [{bundle_key}]：{official_bundle_path.name}（替换 {replaced} 个对象）")
+    return raw_bundle
+
+
+def patch_resources_assets(official_resources_path: Path, loc_map: dict[str, str]) -> bytes:
+    env = _unity_load(official_resources_path)
+    loc_updated = 0
+    for obj in env.objects:
+        if obj.type.name == "TextAsset":
+            ta = obj.read()
+            if getattr(ta, "m_Name", "") == "LocLibraryData":
+                raw_script = ta.m_Script
+                text = raw_script.decode("utf-8", errors="replace") if isinstance(raw_script, bytes) else raw_script
+                items = json.loads(text)
+                for entry in items:
+                    key = entry.get("Key")
+                    zh = loc_map.get(key)
+                    if not zh:
+                        continue
+                    translations = entry.get("Translations", [])
+                    new_translations = []
+                    for t in translations:
+                        lang = t.get("Language")
+                        if lang == "en-US":
+                            new_translations.append(t)
+                        elif lang == "ja-JP":
+                            new_translations.append({"Language": "ja-JP", "Translation": zh})
+                            loc_updated += 1
+                    if not any(t.get("Language") == "ja-JP" for t in new_translations):
+                        new_translations.append({"Language": "ja-JP", "Translation": zh})
+                        loc_updated += 1
+                    entry["Translations"] = new_translations
+                ta.m_Script = json.dumps(items, ensure_ascii=False)
+                ta.save()
+                break
+
+    mat_fixed = apply_font_material_fixes(env)
+    out = env.file.save()
+    _ = _unity_load(out)
+    log(f"resources.assets 同步完成：LocLibraryData 更新 {loc_updated} 条，材质优化 {mat_fixed} 个")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Remote Windows API & caching
+# ---------------------------------------------------------------------------
+
+
+def fetch_remote_manifest(timeout: float = 6.0) -> dict | None:
+    try:
+        req = urllib.request.Request(
+            REMOTE_VERSION_URL,
+            headers={"User-Agent": "MTGA-Mac-CN-AutoUpdater/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("sha256") and data.get("url"):
+            data["sha256"] = str(data["sha256"]).strip().upper()
+            return data
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        log(f"检查远端版本失败（离线或超时）：{exc}")
+    return None
+
+
+def download_remote_zip(
+    url: str,
+    sha256_hex: str,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> Path:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = CACHE_DIR / f"MtgaMod_{sha256_hex}.zip"
+    if cached.is_file() and file_sha256(cached) == sha256_hex:
+        if progress_cb:
+            progress_cb(1.0, "命中本地缓存，跳过重复下载")
+        return cached
+
+    tmp = CACHE_DIR / f"MtgaMod_{sha256_hex}.downloading"
+    req = urllib.request.Request(url, headers={"User-Agent": "MTGA-Mac-CN-AutoUpdater/1.0"})
+    h = hashlib.sha256()
+    downloaded = 0
+    with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        last_report = 0.0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+            h.update(chunk)
+            downloaded += len(chunk)
+            now = time.monotonic()
+            if progress_cb and (now - last_report >= 0.12 or (total and downloaded >= total)):
+                last_report = now
+                if total > 0:
+                    ratio = min(1.0, downloaded / total)
+                    detail = f"{downloaded / 1048576:.1f} MB / {total / 1048576:.1f} MB"
+                else:
+                    ratio = 0.5
+                    detail = f"已下载 {downloaded / 1048576:.1f} MB"
+                progress_cb(ratio, detail)
+
+    actual = h.hexdigest().upper()
+    if actual != sha256_hex:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"汉化包 SHA-256 校验失败：期望 {sha256_hex}，实际 {actual}")
+
+    os.replace(tmp, cached)
+    # Keep only the newest 2 cached zips
+    old_zips = sorted(CACHE_DIR.glob("MtgaMod_*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in old_zips[2:]:
+        old.unlink(missing_ok=True)
+    return cached
+
+
+# ---------------------------------------------------------------------------
+# Backup & Atomic Transaction Helpers
+# ---------------------------------------------------------------------------
+
+
+def current_target_files(gi: GameInstall) -> dict[str, Path]:
+    files: dict[str, Path] = {}
+    loc = resolve_manifest_file(gi.downloads_dir, "Raw", "Raw_ClientLocalization_")
+    card = resolve_manifest_file(gi.downloads_dir, "Raw", "Raw_CardDatabase_")
+    if loc:
+        files["loc"] = loc
+    if card:
+        files["card"] = card
+    for key, prefix in FONT_BUNDLE_KEYS.items():
+        p = resolve_manifest_file(gi.downloads_dir, "AssetBundle", prefix)
+        if p:
+            files[key] = p
+    res = gi.data_dir / "resources.assets"
+    if res.is_file():
+        files["resources"] = res
+    return files
+
+
+def backup_files(files: dict[str, Path], stamp: str) -> tuple[Path, list[tuple[Path, Path | None]]]:
+    bdir = BACKUPS_DIR / stamp
+    bdir.mkdir(parents=True, exist_ok=True)
+    records: list[tuple[Path, Path | None]] = []
+    manifest_info: dict[str, str] = {}
+    for key, dest in files.items():
+        if dest.is_file():
+            bpath = bdir / dest.name
+            shutil.copy2(dest, bpath)
+            records.append((dest, bpath))
+            manifest_info[key] = str(dest)
+        else:
+            records.append((dest, None))
+    (bdir / "backup_paths.json").write_text(
+        json.dumps(manifest_info, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return bdir, records
+
+
+def atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".updating")
+    tmp.write_bytes(data)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+
+
+def rollback_records(records: list[tuple[Path, Path | None]], gi: GameInstall) -> None:
+    touched_app = False
+    for dest, bpath in reversed(records):
+        if bpath and bpath.is_file():
+            shutil.copy2(bpath, dest)
+        if "MTGA.app" in dest.parts:
+            touched_app = True
+    if touched_app:
+        try:
+            codesign_app(gi)
+        except Exception as exc:
+            log(f"回滚后重签名失败：{exc}")
+
+
+def record_patched_state(gi: GameInstall, remote_sha256: str | None, source_desc: str) -> None:
+    targets = current_target_files(gi)
+    patched_hashes = {
+        k: {"name": p.name, "sha256": file_sha256(p)}
+        for k, p in targets.items()
+        if p.is_file()
+    }
+    state = load_state()
+    state.update(
+        {
+            "game_dir": str(gi.game_dir),
+            "launcher": gi.launcher,
+            "game_version": game_version(gi),
+            "patched_files": patched_hashes,
+            "source": source_desc,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+    )
+    if remote_sha256:
+        state["remote_sha256"] = remote_sha256
+    save_state(state)
+
+
+# ---------------------------------------------------------------------------
+# Status / Update Need Evaluation
+# ---------------------------------------------------------------------------
+
+
+def check_update_status(gi: GameInstall, check_remote: bool = True) -> dict:
+    version = game_version(gi)
+    state = load_state()
+    targets = current_target_files(gi)
+    loc = targets.get("loc")
+    card = targets.get("card")
+
+    reasons: list[str] = []
+    if loc is None or card is None:
+        reasons.append(f"游戏 {version} 的本地资源尚未下载完毕")
+    else:
+        if not looks_chinese(loc):
+            reasons.append(f"当前语言库为官方原文（未汉化）")
+        elif enus_cjk_rows(loc) > ENUS_CJK_LIMIT:
+            reasons.append("英文底本异常，需要重新注入")
+
+    if state.get("game_version") and state.get("game_version") != version:
+        reasons.append(f"游戏已从 {state['game_version']} 更新至 {version}")
+
+    recorded = state.get("patched_files", {})
+    for key in ("field_font", "material_settings", "fonts", "resources"):
+        p = targets.get(key)
+        if p is None:
+            reasons.append(f"缺少游戏文件 {key}")
+            continue
+        rec = recorded.get(key)
+        if not rec or rec.get("name") != p.name or rec.get("sha256") != file_sha256(p):
+            reasons.append(f"游戏资源 {p.name} 已被官方更新或重置")
+            break
+
+    remote = fetch_remote_manifest() if check_remote else None
+    remote_sha = remote["sha256"] if remote else None
+    if remote_sha and state.get("remote_sha256") != remote_sha:
+        reasons.append("远端汉化服务器发布了新版汉化")
+
+    # Deduplicate reasons cleanly while preserving order
+    reasons = list(dict.fromkeys(reasons))
+    return {
+        "game_dir": str(gi.game_dir),
+        "launcher": gi.launcher,
+        "version": version,
+        "loc_file": loc.name if loc else None,
+        "card_file": card.name if card else None,
+        "loc_is_chinese": bool(loc and looks_chinese(loc)),
+        "remote": remote,
+        "local_remote_sha256": state.get("remote_sha256"),
+        "needs_update": bool(reasons),
+        "reasons": reasons,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_status(gi: GameInstall) -> None:
+    info = check_update_status(gi, check_remote=True)
+    print(f"游戏目录: {info['game_dir']} ({info['launcher']})")
+    print(f"游戏版本: {info['version']}")
+    print(f"语言库:   {info['loc_file']} -> {'简体中文' if info['loc_is_chinese'] else '非简体中文'}")
+    print(f"卡牌库:   {info['card_file']}")
+    print(f"本地汉化 SHA-256: {info['local_remote_sha256'] or '未记录'}")
+    if info["remote"]:
+        print(f"远端最新 SHA-256: {info['remote']['sha256']}")
+    else:
+        print("远端最新 SHA-256: 无法连接或超时")
+    if info["needs_update"]:
+        print("状态: 需要更新 -> " + "；".join(info["reasons"]))
+    else:
+        print("状态: 已是最新汉化（启动游戏将保持静默）")
+
+
+def _find_mac_pack_root(pack_dir: Path) -> Path:
+    pack_dir = pack_dir.expanduser().resolve()
+    for cand in (pack_dir, pack_dir / "payload/MTGA_Data/Downloads", pack_dir / "MTGA_Data/Downloads"):
+        if (cand / "AssetBundle").is_dir() and (cand / "Raw").is_dir():
+            return cand
+    raise SystemExit(f"不是有效的 Mac 汉化包目录：{pack_dir}")
+
+
+def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: bool, use_ui: bool) -> None:
+    pack = _find_mac_pack_root(pack_dir)
+    targets = current_target_files(gi)
+    required_keys = ("loc", "card", "field_font", "material_settings", "fonts", "resources")
+    for k in required_keys:
+        if k not in targets:
+            raise SystemExit(f"游戏目录缺少 {k}，请先正常打开一次游戏让官方资源下载完整")
+
+    raw_loc_src = pack / "Raw" / targets["loc"].name
+    raw_card_src = pack / "Raw" / targets["card"].name
+    if not raw_loc_src.is_file() or not raw_card_src.is_file():
+        raise SystemExit("该 Mac 汉化包的 Raw 文件名与当前游戏版本不一致，请直接使用 auto-update 自动适配。")
+
+    hud = ProgressReporter(use_ui=use_ui)
+    records: list[tuple[Path, Path | None]] = []
+    try:
+        hud.update(10, "正在安全退出游戏...", gi.app_path.name)
+        stop_game()
+
+        hud.update(22, "正在备份当前官方游戏文件...", "保留回滚副本以便随时还原")
+        _, records = backup_files(targets, f"before-mac-pack-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+
+        hud.update(36, "正在安装简体中文文本库...", targets["loc"].name)
+        if not sqlite_ok(raw_loc_src) or not sqlite_ok(raw_card_src):
+            raise RuntimeError("汉化包内 SQLite 数据库完整性检查未通过")
+        atomic_write_bytes(targets["loc"], raw_loc_src.read_bytes())
+
+        hud.update(48, "正在安装简体中文卡牌库...", targets["card"].name)
+        atomic_write_bytes(targets["card"], raw_card_src.read_bytes())
+
+        # Extract loc_map from installed loc DB for resources.assets LocLibraryData check
+        for idx, (key, prefix) in enumerate(FONT_BUNDLE_KEYS.items()):
+            pct = 58 + idx * 9
+            src_bundle = pack / "AssetBundle" / targets[key].name
+            if not src_bundle.is_file():
+                raise RuntimeError(f"汉化包缺少字体文件：{targets[key].name}")
+            hud.update(pct, "正在安装并优化中文字体包...", targets[key].name)
+            env = _unity_load(src_bundle)
+            if key in ("fonts", "material_settings"):
+                apply_font_material_fixes(env)
+            data = env.file.save(packer="none") if key in ("fonts", "material_settings") else src_bundle.read_bytes()
+            crc = expected_crc(targets[key].name)
+            if crc is not None:
+                data = forge_uncompressed(data, crc)
+            atomic_write_bytes(targets[key], data)
+
+        hud.update(86, "正在应用字体阴影优化与界面资源...", "Data/resources.assets")
+        res_src = pack / "Data/resources.assets"
+        if res_src.is_file():
+            env_res = _unity_load(res_src)
+            apply_font_material_fixes(env_res)
+            atomic_write_bytes(targets["resources"], env_res.file.save())
+
+        hud.update(94, "正在重新签署应用签名...", "codesign MTGA.app")
+        codesign_app(gi)
+
+        remote_sha = None
+        if record_remote_sha:
+            rem = fetch_remote_manifest()
+            if rem:
+                remote_sha = rem["sha256"]
+        record_patched_state(gi, remote_sha, f"mac-pack:{pack.name}")
+        hud.finish("汉化包安装完成！", f"已成功汉化《万智牌竞技场》{game_version(gi)}")
+    except BaseException as exc:
+        if records:
+            rollback_records(records, gi)
+        hud.fail("汉化安装失败（已自动回滚）", str(exc))
+        raise
+
+
+def _run_conversion_pipeline(
+    zip_path: Path,
+    targets: dict[str, Path],
+    donor_dir: Path,
+    hud: ProgressReporter | None = None,
+) -> None:
+    """Apply remote Windows localization zip onto target macOS files."""
+    if hud:
+        hud.update(45, "正在读取汉化包内容...", zip_path.name)
+    with zipfile.ZipFile(zip_path) as zf:
+        win_loc_bytes = zf.read("BepInEx/extras/Raw_ClientLocalization.mtga")
+        win_card_bytes = zf.read("BepInEx/extras/Raw_CardDatabase.mtga")
+
+    if hud:
+        hud.update(56, "正在注入界面汉化文本...", targets["loc"].name)
+    loc_changed, loc_map = inject_localization_db(win_loc_bytes, targets["loc"])
+    log(f"界面文本注入更新 {loc_changed} 行，共有 {len(loc_map)} 条中文映射")
+
+    if hud:
+        hud.update(66, "正在注入牌面汉化文本...", targets["card"].name)
+    card_changed = inject_card_db(win_card_bytes, targets["card"])
+    log(f"卡牌文本注入更新 {card_changed} 行")
+
+    for idx, key in enumerate(("field_font", "material_settings", "fonts")):
+        pct = 74 + idx * 5
+        if hud:
+            hud.update(pct, "正在移植中文字体并修正校验...", targets[key].name)
+        patched_bundle = patch_font_bundle(targets[key], key, donor_dir)
+        atomic_write_bytes(targets[key], patched_bundle)
+
+    if hud:
+        hud.update(89, "正在同步早期界面文本与字体材质...", "resources.assets")
+    patched_res = patch_resources_assets(targets["resources"], loc_map)
+    atomic_write_bytes(targets["resources"], patched_res)
+
+
+def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) -> None:
+    if LOCK_FILE.exists():
+        try:
+            pid = int(LOCK_FILE.read_text().strip() or "0")
+            if pid > 0:
+                os.kill(pid, 0)
+                raise SystemExit("已有另一个汉化更新任务正在运行")
+        except (ValueError, OSError):
+            pass
+    ROOT.mkdir(parents=True, exist_ok=True)
+    LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+
+    hud = ProgressReporter(use_ui=use_ui)
+    records: list[tuple[Path, Path | None]] = []
+    try:
+        hud.update(5, "正在检查游戏状态...", "若游戏正在运行将自动安全退出")
+        stop_game()
+
+        targets = current_target_files(gi)
+        for k in ("loc", "card", "field_font", "material_settings", "fonts", "resources"):
+            if k not in targets:
+                raise RuntimeError(
+                    f"未找到完整的游戏资源（缺少 {k}）。请先启动一次《万智牌竞技场》完成官方资源下载后再试。"
+                )
+
+        if not (DONOR_DIR / "donor_manifest.json").is_file():
+            raise RuntimeError(f"缺少中文字体母本：{DONOR_DIR}")
+
+        hud.update(10, "正在获取最新汉化版本信息...", REMOTE_VERSION_URL)
+        remote = fetch_remote_manifest(timeout=10.0)
+        if not remote:
+            raise RuntimeError("无法连接汉化服务器（package.lenitatis.com），请检查网络或代理设置后重试。")
+
+        hud.update(12, "正在从汉化服务器下载最新汉化包...", "准备连接腾讯云节点...")
+        zip_path = download_remote_zip(
+            remote["url"],
+            remote["sha256"],
+            progress_cb=lambda r, detail: hud.update(12 + r * 30.0, "正在下载最新汉化包...", detail),
+        )
+
+        hud.update(50, "正在备份当前游戏文件...", "保证更新失败时可完整回滚")
+        _, records = backup_files(targets, f"auto-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+
+        _run_conversion_pipeline(zip_path, targets, DONOR_DIR, hud=hud)
+
+        hud.update(95, "正在签署 MTGA.app 应用签名...", "codesign --verify --strict")
+        codesign_app(gi)
+
+        record_patched_state(gi, remote["sha256"], f"remote:{remote['sha256']}")
+
+        if relaunch:
+            hud.update(98, "正在重新打开《万智牌竞技场》...", "首次汉化请在游戏设置中将语言选为日语（即显示简体中文）")
+            launch_game(gi)
+
+        hud.finish("汉化更新完成！", f"当前版本 {game_version(gi)} 已汉化就绪")
+        notify(f"《万智牌竞技场》{game_version(gi)} 汉化已更新完成！")
+    except BaseException as exc:
+        if records:
+            rollback_records(records, gi)
+        hud.fail("汉化更新失败（已自动回滚）", str(exc))
+        raise
+    finally:
+        LOCK_FILE.unlink(missing_ok=True)
+
+
+def cmd_rollback(gi: GameInstall, backup_dir_arg: str | None) -> None:
+    if mtga_pids():
+        stop_game()
+    if backup_dir_arg:
+        bdir = Path(backup_dir_arg).expanduser().resolve()
+    else:
+        candidates = sorted(BACKUPS_DIR.glob("official-*")) or sorted(BACKUPS_DIR.iterdir(), key=lambda p: p.stat().st_mtime)
+        if not candidates:
+            raise SystemExit("没有找到可还原的备份目录")
+        bdir = candidates[0]
+    paths_file = bdir / "backup_paths.json"
+    if paths_file.is_file():
+        mapping = json.loads(paths_file.read_text(encoding="utf-8"))
+        for _, dest_str in mapping.items():
+            dest = Path(dest_str)
+            src = bdir / dest.name
+            if src.is_file():
+                atomic_write_bytes(dest, src.read_bytes())
+                log(f"已还原：{dest}")
+    else:
+        targets = current_target_files(gi)
+        for _, dest in targets.items():
+            src = bdir / dest.name
+            if src.is_file():
+                atomic_write_bytes(dest, src.read_bytes())
+                log(f"已还原：{dest}")
+    codesign_app(gi)
+    log("官方文件已还原并完成重签名。")
+
+
+def _prompt_user_update(reasons: list[str]) -> bool:
+    reason_text = "；".join(reasons)
+    msg = f"检测到《万智牌竞技场》需要更新汉化：\n{reason_text}\n\n是否立即一键自动更新？（更新过程中会显示进度条，完成后自动重开游戏）"
+    script = (
+        "display dialog "
+        + json.dumps(msg, ensure_ascii=False)
+        + ' buttons {"稍后", "立即一键更新汉化"} default button "立即一键更新汉化" with title "万智牌汉化自动更新" giving up after 120'
+    )
+    res = subprocess.run(["osascript", "-e", script], text=True, capture_output=True)
+    return "立即一键更新汉化" in (res.stdout or "")
+
+
+def cmd_check_and_prompt(gi: GameInstall, relaunch: bool = False) -> None:
+    info = check_update_status(gi, check_remote=True)
+    if not info["needs_update"]:
+        subprocess.run(
+            [
+                "osascript",
+                "-e",
+                f'display dialog {json.dumps(f"当前《万智牌竞技场》({info["version"]}) 已是最新简体中文汉化，无需更新。", ensure_ascii=False)} buttons {{"好"}} default button "好" with title "万智牌汉化"',
+            ],
+            check=False,
+        )
+        return
+    if _prompt_user_update(info["reasons"]):
+        cmd_auto_update(gi, relaunch=relaunch, use_ui=True, force=True)
+
+
+def cmd_watch(gi: GameInstall) -> None:
+    log(f"后台监听已启动：游戏目录={gi.game_dir} ({gi.launcher})")
+    checked_pids: set[int] = set()
+    while True:
+        try:
+            current = mtga_pids()
+            checked_pids &= current
+            fresh = current - checked_pids
+            if fresh:
+                # Give freshly launched game a moment if downloading Manifest/Raw
+                info = check_update_status(gi, check_remote=True)
+                if info["needs_update"]:
+                    log(f"检测到游戏启动 {sorted(fresh)}，需要更新：{'；'.join(info['reasons'])}")
+                    if _prompt_user_update(info["reasons"]):
+                        subprocess.run(
+                            [str(VENV_PY if VENV_PY.exists() else sys.executable), str(Path(__file__).resolve()), "auto-update", "--relaunch", "--game-dir", str(gi.game_dir)],
+                            check=False,
+                        )
+                        # Mark relaunched PIDs as checked to avoid re-prompting
+                        time.sleep(2.0)
+                        checked_pids |= mtga_pids()
+                        continue
+                else:
+                    log(f"检测到游戏启动 {sorted(fresh)}，汉化已是最新，保持静默")
+                checked_pids |= fresh
+        except Exception as exc:
+            log(f"后台监听异常：{exc}")
+        time.sleep(2.5)
+
+
+def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
+    """End-to-end verification against a temporary sandbox copy of official files."""
+    if not official_dir.is_dir():
+        raise SystemExit(f"找不到官方备份目录：{official_dir}")
+
+    with tempfile.TemporaryDirectory(prefix="mtga_pipeline_test_") as tmp_str:
+        sandbox = Path(tmp_str)
+        donor_dir = sandbox / "font_donor"
+        if tar_xz_path and tar_xz_path.is_file():
+            donor_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tar_xz_path, "r:xz") as tf:
+                tf.extractall(donor_dir, filter="data")
+        else:
+            donor_dir = DONOR_DIR
+
+        targets: dict[str, Path] = {}
+        for key, prefix in (
+            ("loc", "Raw_ClientLocalization_"),
+            ("card", "Raw_CardDatabase_"),
+            *FONT_BUNDLE_KEYS.items(),
+        ):
+            src = sorted(official_dir.glob(f"{prefix}*.mtga"))
+            if not src:
+                raise SystemExit(f"测试沙盒缺少：{prefix}")
+            dst = sandbox / src[0].name
+            shutil.copy2(src[0], dst)
+            targets[key] = dst
+
+        res_src = official_dir / "resources.assets"
+        if not res_src.is_file():
+            raise SystemExit("测试沙盒缺少 resources.assets")
+        res_dst = sandbox / "resources.assets"
+        shutil.copy2(res_src, res_dst)
+        targets["resources"] = res_dst
+
+        remote = fetch_remote_manifest(timeout=10.0)
+        if not remote:
+            raise SystemExit("无法请求 https://package.lenitatis.com/version.json")
+        zip_path = download_remote_zip(remote["url"], remote["sha256"])
+
+        _run_conversion_pipeline(zip_path, targets, donor_dir, hud=None)
+
+        # Assertions
+        assert sqlite_ok(targets["loc"]), "loc quick_check failed"
+        assert looks_chinese(targets["loc"]), "loc looks_chinese failed"
+        assert enus_cjk_rows(targets["loc"]) <= ENUS_CJK_LIMIT, "enUS corrupted"
+        assert sqlite_ok(targets["card"]), "card quick_check failed"
+        con_c = connect_ro(targets["card"])
+        f1_zh = sum(
+            1
+            for (t,) in con_c.execute("SELECT Loc FROM Localizations_jaJP WHERE Formatted=1")
+            if is_chinese_text(t)
+        )
+        f1_total = con_c.execute("SELECT COUNT(*) FROM Localizations_jaJP WHERE Formatted=1").fetchone()[0]
+        con_c.close()
+        assert f1_zh > 60000, f"Formatted=1 Chinese count too low: {f1_zh}/{f1_total}"
+
+        for key in ("field_font", "material_settings", "fonts"):
+            p = targets[key]
+            crc = expected_crc(p.name)
+            assert crc is not None
+            assert unity_crc(p.read_bytes()) == crc, f"{p.name} CRC mismatch"
+            _ = _unity_load(p)
+
+        env_r = _unity_load(targets["resources"])
+        loc_lib_cjk = 0
+        for obj in env_r.objects:
+            if obj.type.name == "TextAsset":
+                ta = obj.read()
+                if getattr(ta, "m_Name", "") == "LocLibraryData":
+                    txt = ta.m_Script.decode("utf-8") if isinstance(ta.m_Script, bytes) else ta.m_Script
+                    data = json.loads(txt)
+                    assert len(data) > 500
+                    loc_lib_cjk = len(CJK_RE.findall(txt))
+                    break
+        assert loc_lib_cjk > 10000, f"LocLibraryData CJK count too low: {loc_lib_cjk}"
+        print(
+            f"PIPELINE TEST PASSED: remote_sha256={remote['sha256']}, "
+            f"card_f1_zh={f1_zh}/{f1_total}, loc_lib_cjk={loc_lib_cjk}, all 3 bundle CRCs verified."
+        )
+
+
+def main(argv: list[str]) -> None:
+    if len(argv) < 2:
+        raise SystemExit(
+            "用法: status | build-donor | install-mac-pack | auto-update | watch | check-and-prompt | rollback | test-pipeline"
+        )
+    cmd = argv[1]
+    args = argv[2:]
+
+    def pop_opt(flag: str) -> str | None:
+        if flag in args:
+            idx = args.index(flag)
+            val = args[idx + 1]
+            del args[idx : idx + 2]
+            return val
+        return None
+
+    def pop_flag(flag: str) -> bool:
+        if flag in args:
+            args.remove(flag)
+            return True
+        return False
+
+    game_dir_arg = pop_opt("--game-dir")
+    tar_xz_arg = pop_opt("--tar-xz")
+    use_ui = not pop_flag("--no-ui")
+    relaunch = pop_flag("--relaunch")
+    force = pop_flag("--force")
+    record_remote_sha = pop_flag("--record-remote-sha")
+
+    if cmd == "build-donor":
+        if len(args) < 3:
+            raise SystemExit("用法: build-donor <mac_pack_dir> <official_dir> <out_donor_dir> [--tar-xz <file>]")
+        build_font_donor(
+            Path(args[0]).expanduser().resolve(),
+            Path(args[1]).expanduser().resolve(),
+            Path(args[2]).expanduser().resolve(),
+            Path(tar_xz_arg).expanduser().resolve() if tar_xz_arg else None,
+        )
+        return
+
+    if cmd == "test-pipeline":
+        off_dir = Path(args[0]).expanduser().resolve() if args else (BACKUPS_DIR / "official-2026.65.20")
+        cmd_test_pipeline(off_dir, Path(tar_xz_arg).expanduser().resolve() if tar_xz_arg else None)
+        return
+
+    gi = resolve_game(game_dir_arg, interactive=(cmd not in ("watch", "status")))
+
+    if cmd == "status":
+        cmd_status(gi)
+    elif cmd == "install-mac-pack":
+        if not args:
+            raise SystemExit("用法: install-mac-pack <mac_pack_dir> [--record-remote-sha] [--no-ui]")
+        cmd_install_mac_pack(gi, Path(args[0]), record_remote_sha=record_remote_sha, use_ui=use_ui)
+    elif cmd == "auto-update":
+        cmd_auto_update(gi, relaunch=relaunch, use_ui=use_ui, force=force)
+    elif cmd == "watch":
+        cmd_watch(gi)
+    elif cmd == "check-and-prompt":
+        cmd_check_and_prompt(gi, relaunch=relaunch)
+    elif cmd == "rollback":
+        cmd_rollback(gi, args[0] if args else None)
+    else:
+        raise SystemExit(f"未知命令：{cmd}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)
