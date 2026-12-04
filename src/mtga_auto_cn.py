@@ -65,14 +65,49 @@ FONT_BUNDLE_KEYS = {
     "fonts": "Fonts_",
 }
 
-SHADOW_CLEAN_TARGETS = {
-    "Font_Default_JP - Achievement",
-    "Font_Default_JP - Achievement_Popup",
-    "Font_Default_JP - Outline_Black",
-    "Font_Title_JP - Outline_Black",
-}
-FONT_VARIANTS = {
-    "Font_Default_JP - Unified_Challenges",
+UI_FONT_PREFAB_PREFIXES = (
+    "Bucket_Prefab.AchievementsScreenPrefab_0_",
+    "Bucket_Prefab.AvatarSelectPanelPrefab_0_",
+    "Bucket_Prefab.BattlePassPurchasePrefab_0_",
+    "Bucket_Prefab.BoosterChamberV2Prefab_0_",
+    "Bucket_Prefab.CardBackSelectorPopupPrefab_0_",
+    "Bucket_Prefab.CardViewerPrefab_0_",
+    "Bucket_Prefab.EmoteSelectionScreenViewPrefab_0_",
+    "Bucket_Prefab.FactionalizedEventPagePrefab_0_",
+    "Bucket_Prefab.FlyingTextPrefab_0_",
+    "Bucket_Prefab.HomePageBillboardPrefab_0_",
+    "Bucket_Prefab.HomePrefab_0_",
+    "Bucket_Prefab.LearnToPlayPrefab_0_",
+    "Bucket_Prefab.LearnToPlayTableOfContentsPrefab_0_",
+    "Bucket_Prefab.PetPopUpV2Prefab_0_",
+    "Bucket_Prefab.PlayBladeV3Prefab_0_",
+    "Bucket_Prefab.PrizeWallPrefab_0_",
+    "Bucket_Prefab.ProfilePrefab_0_",
+    "Bucket_Prefab.RewardPrefabs_1_",
+    "Bucket_Prefab.RewardTrackPrefab_0_",
+    "Bucket_Prefab.SealedBoosterOpenV2Prefab_0_",
+    "Bucket_Prefab.SideboardInterfacePrefab_0_",
+    "Bucket_Prefab.SocialBladePrefab_0_",
+    "Bucket_Prefab.SpecializePopupPrefab_0_",
+    "Bucket_Prefab.StorePrefab_0_",
+    "Bucket_Prefab.TableDraftPrefab_0_",
+    "Bucket_Prefab.TitleSelectPanelPrefab_0_",
+    "Bucket_Prefab.VSScreenPrefab_0_",
+    "Bucket_Prefab.WrapperDeckBuilderPrefab_0_",
+    "Bucket_UI.DuelScene.ManaWheel.PoolPreviewResources_0_",
+    "Bucket_UI.DuelScene.ManaWheel.WedgeConfig_0_",
+)
+
+BLEED_ZERO_FLOATS = {
+    "_GlowInner",
+    "_GlowOuter",
+    "_GlowOffset",
+    "_GlowPower",
+    "_UnderlayDilate",
+    "_UnderlayOffsetX",
+    "_UnderlayOffsetY",
+    "_UnderlaySoftness",
+    "_OutlineWidth",
 }
 
 
@@ -826,31 +861,73 @@ def apply_font_material_fixes(env) -> int:
             continue
         mat = obj.read()
         name = getattr(mat, "m_Name", "")
-        recalc = name.startswith(("Font_Default - ", "Font_Title - ")) or name in (SHADOW_CLEAN_TARGETS | FONT_VARIANTS)
-        if not recalc:
+        if not name.startswith(("Font_Default", "Font_Title", "LiberationSans")):
             continue
+        is_cjk_atlas = name.startswith(("Font_Default", "Font_Title")) and not any(
+            tag in name for tag in ("_KR", "_RU", "_Phyrexian")
+        )
         props = mat.m_SavedProperties
-        clean_shadow = name in SHADOW_CLEAN_TARGETS or name.endswith("Outline_Black")
+        modified = False
         new_floats = []
         for k, v in props.m_Floats:
-            if clean_shadow and k in {"_OutlineWidth", "_UnderlayDilate", "_UnderlayOffsetX", "_UnderlayOffsetY", "_UnderlaySoftness"}:
-                new_floats.append((k, 0.0))
-            elif k == "_GradientScale":
-                new_floats.append((k, 5.0))
-            elif k in {"_TextureWidth", "_TextureHeight"}:
-                new_floats.append((k, 2048.0))
-            elif k in {"_ScaleRatioA", "_ScaleRatioB", "_ScaleRatioC"}:
-                new_floats.append((k, 1.0))
-            else:
-                new_floats.append((k, v))
+            nv = v
+            if k in BLEED_ZERO_FLOATS:
+                nv = 0.0
+            elif is_cjk_atlas and k == "_GradientScale":
+                nv = 5.0
+            elif is_cjk_atlas and k in {"_TextureWidth", "_TextureHeight"}:
+                nv = 2048.0
+            elif is_cjk_atlas and k in {"_ScaleRatioA", "_ScaleRatioB", "_ScaleRatioC"}:
+                nv = 1.0
+            if nv != v:
+                modified = True
+            new_floats.append((k, nv))
         props.m_Floats = new_floats
-        if clean_shadow:
-            for k, color in props.m_Colors:
-                if k == "_UnderlayColor":
-                    color.a = 0.0
-        mat.save()
-        changed += 1
+        for k, color in props.m_Colors:
+            if k in {"_UnderlayColor", "_GlowColor"} and color.a != 0.0:
+                color.a = 0.0
+                modified = True
+        if modified:
+            mat.save()
+            changed += 1
     return changed
+
+
+def resolve_ui_prefab_bundles(downloads_dir: Path) -> list[Path]:
+    found: list[Path] = []
+    for prefix in UI_FONT_PREFAB_PREFIXES:
+        p = resolve_manifest_file(downloads_dir, "AssetBundle", prefix)
+        if p and p.is_file():
+            found.append(p)
+    return found
+
+
+def patch_ui_prefab_bundles(
+    prefab_paths: list[Path],
+    progress_cb: Callable[[int, int, Path], None] | None = None,
+) -> tuple[int, int]:
+    bundles_patched = 0
+    materials_fixed = 0
+    total = len(prefab_paths)
+    for idx, p in enumerate(prefab_paths, 1):
+        if progress_cb:
+            progress_cb(idx, total, p)
+        env = _unity_load(p)
+        fixed = apply_font_material_fixes(env)
+        if fixed == 0:
+            continue
+        raw = env.file.save(packer="none")
+        crc = expected_crc(p.name)
+        if crc is not None:
+            raw = forge_uncompressed(raw, crc)
+            if unity_crc(raw) != crc:
+                raise RuntimeError(f"{p.name} CRC 校验失败")
+        _ = _unity_load(raw)
+        atomic_write_bytes(p, raw)
+        bundles_patched += 1
+        materials_fixed += fixed
+    log(f"界面预制体材质清理完成：处理 {bundles_patched}/{total} 个资源包，共优化 {materials_fixed} 个字体材质")
+    return bundles_patched, materials_fixed
 
 
 def build_font_donor(mac_pack_dir: Path, official_dir: Path, out_donor_dir: Path, tar_xz_out: Path | None = None) -> dict:
@@ -1018,19 +1095,7 @@ def patch_sharedassets0(official_sharedassets0_path: Path) -> bytes:
     dyn_count = patch_dynamic_fallbacks(env)
     if dyn_count < 4:
         raise RuntimeError(f"sharedassets0.assets 中仅匹配到 {dyn_count}/4 个动态回退字体")
-    glow_fixed = 0
-    for obj in env.objects:
-        if obj.type.name != "Material":
-            continue
-        mat = obj.read()
-        if getattr(mat, "m_Name", "") == "Font_Title Material":
-            props = mat.m_SavedProperties
-            props.m_Floats = [
-                (k, 0.0 if k in {"_GlowInner", "_GlowOuter", "_GlowPower", "_UnderlaySoftness"} else v)
-                for k, v in props.m_Floats
-            ]
-            mat.save()
-            glow_fixed += 1
+    glow_fixed = apply_font_material_fixes(env)
     out = env.file.save()
     _ = _unity_load(out)
     log(f"sharedassets0.assets 同步完成：已启用 {dyn_count} 个系统简体中文字体回退，材质优化 {glow_fixed} 个")
@@ -1182,6 +1247,12 @@ def record_patched_state(gi: GameInstall, remote_sha256: str | None, source_desc
         for k, p in targets.items()
         if p.is_file()
     }
+    prefabs = resolve_ui_prefab_bundles(gi.downloads_dir)
+    patched_prefabs = {
+        p.name.rsplit("_", 1)[0] + "_": {"name": p.name, "sha256": file_sha256(p)}
+        for p in prefabs
+        if p.is_file()
+    }
     state = load_state()
     state.update(
         {
@@ -1189,6 +1260,7 @@ def record_patched_state(gi: GameInstall, remote_sha256: str | None, source_desc
             "launcher": gi.launcher,
             "game_version": game_version(gi),
             "patched_files": patched_hashes,
+            "patched_prefabs": patched_prefabs,
             "source": source_desc,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         }
@@ -1232,6 +1304,17 @@ def check_update_status(gi: GameInstall, check_remote: bool = True) -> dict:
         if not rec or rec.get("name") != p.name or rec.get("sha256") != file_sha256(p):
             reasons.append(f"游戏资源 {p.name} 已被官方更新或重置")
             break
+
+    rec_prefabs = state.get("patched_prefabs", {})
+    if not rec_prefabs:
+        reasons.append("尚未应用界面字体发光与阴影修复")
+    else:
+        for p in resolve_ui_prefab_bundles(gi.downloads_dir):
+            pref_key = p.name.rsplit("_", 1)[0] + "_"
+            rec = rec_prefabs.get(pref_key)
+            if not rec or rec.get("name") != p.name or rec.get("sha256") != file_sha256(p):
+                reasons.append(f"界面字体材质包 {p.name} 需要重新应用修复")
+                break
 
     remote = fetch_remote_manifest() if check_remote else None
     remote_sha = remote["sha256"] if remote else None
@@ -1303,8 +1386,13 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
         hud.update(10, "正在安全退出游戏...", gi.app_path.name)
         stop_game()
 
+        prefab_paths = resolve_ui_prefab_bundles(gi.downloads_dir)
+        backup_map = dict(targets)
+        for i, pp in enumerate(prefab_paths):
+            backup_map[f"prefab_{i}"] = pp
+
         hud.update(22, "正在备份当前官方游戏文件...", "保留回滚副本以便随时还原")
-        _, records = backup_files(targets, f"before-mac-pack-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+        _, records = backup_files(backup_map, f"before-mac-pack-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
 
         hud.update(36, "正在安装简体中文文本库...", targets["loc"].name)
         if not sqlite_ok(raw_loc_src) or not sqlite_ok(raw_card_src):
@@ -1334,7 +1422,7 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
                 data = forge_uncompressed(data, crc)
             atomic_write_bytes(targets[key], data)
 
-        hud.update(86, "正在应用字体阴影优化与界面资源...", "Data/resources.assets & sharedassets0.assets")
+        hud.update(84, "正在应用字体阴影优化与界面资源...", "Data/resources.assets & sharedassets0.assets")
         res_src = pack / "Data/resources.assets"
         if res_src.is_file():
             env_res = _unity_load(res_src)
@@ -1342,7 +1430,16 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
             atomic_write_bytes(targets["resources"], env_res.file.save())
         atomic_write_bytes(targets["sharedassets0"], patch_sharedassets0(targets["sharedassets0"]))
 
-        hud.update(94, "正在重新签署应用签名与切换语言...", "codesign MTGA.app")
+        patch_ui_prefab_bundles(
+            prefab_paths,
+            progress_cb=lambda idx, total, p: hud.update(
+                88 + (idx / max(total, 1)) * 6.0,
+                "正在清理界面字体阴影与外发光溢出...",
+                f"({idx}/{total}) {p.name}",
+            ),
+        )
+
+        hud.update(95, "正在重新签署应用签名与切换语言...", "codesign MTGA.app")
         codesign_app(gi)
         set_game_language_japanese()
 
@@ -1364,6 +1461,7 @@ def _run_conversion_pipeline(
     zip_path: Path,
     targets: dict[str, Path],
     donor_dir: Path,
+    prefab_paths: list[Path] | None = None,
     hud: ProgressReporter | None = None,
 ) -> None:
     """Apply remote Windows localization zip onto target macOS files."""
@@ -1384,21 +1482,35 @@ def _run_conversion_pipeline(
     log(f"卡牌文本注入更新 {card_changed} 行")
 
     for idx, key in enumerate(("field_font", "material_settings", "fonts")):
-        pct = 74 + idx * 5
+        pct = 74 + idx * 4
         if hud:
             hud.update(pct, "正在移植中文字体并修正校验...", targets[key].name)
         patched_bundle = patch_font_bundle(targets[key], key, donor_dir)
         atomic_write_bytes(targets[key], patched_bundle)
 
     if hud:
-        hud.update(87, "正在同步早期界面文本与字体材质...", "resources.assets")
+        hud.update(86, "正在同步早期界面文本与字体材质...", "resources.assets")
     patched_res = patch_resources_assets(targets["resources"], loc_map)
     atomic_write_bytes(targets["resources"], patched_res)
 
     if hud:
-        hud.update(91, "正在修复系统简体中文动态字体回退...", "sharedassets0.assets")
+        hud.update(89, "正在修复系统简体中文动态字体回退...", "sharedassets0.assets")
     patched_s0 = patch_sharedassets0(targets["sharedassets0"])
     atomic_write_bytes(targets["sharedassets0"], patched_s0)
+
+    if prefab_paths:
+        patch_ui_prefab_bundles(
+            prefab_paths,
+            progress_cb=(
+                lambda idx, total, p: hud.update(
+                    90 + (idx / max(total, 1)) * 4.5,
+                    "正在清理界面字体阴影与外发光溢出...",
+                    f"({idx}/{total}) {p.name}",
+                )
+            )
+            if hud
+            else None,
+        )
 
 
 def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) -> None:
@@ -1441,10 +1553,15 @@ def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) 
             progress_cb=lambda r, detail: hud.update(12 + r * 30.0, "正在下载最新汉化包...", detail),
         )
 
-        hud.update(50, "正在备份当前游戏文件...", "保证更新失败时可完整回滚")
-        _, records = backup_files(targets, f"auto-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+        prefab_paths = resolve_ui_prefab_bundles(gi.downloads_dir)
+        backup_map = dict(targets)
+        for i, pp in enumerate(prefab_paths):
+            backup_map[f"prefab_{i}"] = pp
 
-        _run_conversion_pipeline(zip_path, targets, DONOR_DIR, hud=hud)
+        hud.update(50, "正在备份当前游戏文件...", "保证更新失败时可完整回滚")
+        _, records = backup_files(backup_map, f"auto-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+
+        _run_conversion_pipeline(zip_path, targets, DONOR_DIR, prefab_paths=prefab_paths, hud=hud)
 
         hud.update(95, "正在签署 MTGA.app 并自动设置游戏语言...", "codesign & ClientLanguage=ja-JP")
         codesign_app(gi)
@@ -1597,12 +1714,19 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
         shutil.copy2(s0_src, s0_dst)
         targets["sharedassets0"] = s0_dst
 
+        prefab_dsts: list[Path] = []
+        vs_src = sorted(official_dir.glob("Bucket_Prefab.VSScreenPrefab_0_*.mtga"))
+        if vs_src:
+            vs_dst = sandbox / vs_src[0].name
+            shutil.copy2(vs_src[0], vs_dst)
+            prefab_dsts.append(vs_dst)
+
         remote = fetch_remote_manifest(timeout=10.0)
         if not remote:
             raise SystemExit("无法请求 https://package.lenitatis.com/version.json")
         zip_path = download_remote_zip(remote["url"], remote["sha256"])
 
-        _run_conversion_pipeline(zip_path, targets, donor_dir, hud=None)
+        _run_conversion_pipeline(zip_path, targets, donor_dir, prefab_paths=prefab_dsts, hud=None)
 
         # Assertions
         assert sqlite_ok(targets["loc"]), "loc quick_check failed"
@@ -1656,9 +1780,21 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
                         found_dyn += 1
             assert found_dyn == 4, f"{label} only had {found_dyn}/4 Hiragino fallbacks"
 
+        for vp in prefab_dsts:
+            crc = expected_crc(vp.name)
+            assert crc is not None
+            assert unity_crc(vp.read_bytes()) == crc, f"{vp.name} CRC mismatch"
+            ev = _unity_load(vp)
+            mats = {o.read().m_Name: dict(o.read().m_SavedProperties.m_Floats) for o in ev.objects if o.type.name == "Material"}
+            assert mats["Font_Title - GlowOrange"]["_GlowOuter"] == 0.0
+            assert mats["Font_Title - GlowOrange"]["_GlowPower"] == 0.0
+            u = mats["Font_Title_USERNAME - Drop Shadow"]
+            assert u["_TextureWidth"] == 2048.0 and u["_GradientScale"] == 5.0
+            assert u["_UnderlayOffsetX"] == 0.0 and u["_UnderlayOffsetY"] == 0.0
+
         print(
             f"PIPELINE TEST PASSED: remote_sha256={remote['sha256']}, "
-            f"card_f1_zh={f1_zh}/{f1_total}, loc_lib_cjk={loc_lib_cjk}, all 3 bundle CRCs + dynamic Chinese fallbacks verified."
+            f"card_f1_zh={f1_zh}/{f1_total}, loc_lib_cjk={loc_lib_cjk}, all bundle CRCs + dynamic Chinese fallbacks + prefab glow/shadow cleanup verified."
         )
 
 
