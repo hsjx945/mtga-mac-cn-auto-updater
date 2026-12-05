@@ -47,8 +47,32 @@ DONOR_DIR = ROOT / "font_donor"
 BACKUPS_DIR = ROOT / "backups"
 CACHE_DIR = ROOT / "cache"
 STATE_FILE = ROOT / "state.json"
+CONFIG_FILE = ROOT / "config.json"
+MEMO_FILE = ROOT / "memo.json"
 LOG_FILE = ROOT / "updater.log"
 LOCK_FILE = ROOT / "update.lock"
+
+SYNTH_LOC_ID_BASE = 900_000_000
+
+DEFAULT_CONFIG: dict[str, object] = {
+    "show_card_meta": False,
+    "show_card_memo": False,
+    "draft_overlay_enabled": True,
+    "draft_advanced_rating": True,
+    "draft_always_premier": True,
+    "draft_user_skill_level": "all",
+    "draft_min_games": 200,
+    "check_disconnection": True,
+}
+
+RARITY_CN: dict[int, str] = {
+    0: "特殊",
+    1: "基本地",
+    2: "普通(C)",
+    3: "非普通(U)",
+    4: "稀有(R)",
+    5: "秘稀(M)",
+}
 
 REMOTE_VERSION_URL = "https://package.lenitatis.com/version.json"
 STEAM_APP_ID = "2141910"
@@ -126,6 +150,55 @@ def save_state(state: dict) -> None:
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
+
+
+def load_config() -> dict[str, object]:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.is_file():
+        try:
+            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if k in cfg:
+                        cfg[k] = v
+        except (OSError, json.JSONDecodeError):
+            pass
+    return cfg
+
+
+def save_config(cfg: dict[str, object]) -> None:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    merged = dict(DEFAULT_CONFIG)
+    for k, v in cfg.items():
+        if k in merged:
+            merged[k] = v
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_FILE)
+
+
+def load_memo_map(memo_path: Path = MEMO_FILE) -> dict[str, str]:
+    if not memo_path.is_file():
+        return {}
+    try:
+        raw = json.loads(memo_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[str, str] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                name = str(item.get("name", "")).strip()
+                memo = str(item.get("memo", "")).strip()
+                if name and memo:
+                    out[name.lower()] = memo
+    elif isinstance(raw, dict):
+        for k, v in raw.items():
+            name = str(k).strip()
+            memo = str(v).strip()
+            if name and memo:
+                out[name.lower()] = memo
+    return out
 
 
 def file_sha256(path: Path) -> str:
@@ -609,6 +682,124 @@ def inject_card_db(win_card_bytes: bytes, target_card_path: Path) -> int:
     if not sqlite_ok(target_card_path):
         raise RuntimeError(f"注入后 {target_card_path.name} SQLite 完整性校验失败")
     return changed
+
+
+def strip_card_extras(card_db_path: Path) -> int:
+    """Restore any cards previously modified by apply_card_extras."""
+    dst = sqlite3.connect(card_db_path)
+    restored = 0
+    try:
+        has_backup = dst.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_mtga_cn_flavor_backup'"
+        ).fetchone()
+        if has_backup:
+            dst.execute(
+                """
+                UPDATE Cards
+                SET FlavorTextId = COALESCE(
+                    (SELECT OrigFlavorTextId FROM _mtga_cn_flavor_backup b WHERE b.GrpId = Cards.GrpId),
+                    FlavorTextId
+                )
+                WHERE GrpId IN (SELECT GrpId FROM _mtga_cn_flavor_backup)
+                """
+            )
+            restored = dst.total_changes
+            dst.execute("DROP TABLE _mtga_cn_flavor_backup")
+        dst.execute("DELETE FROM Localizations_jaJP WHERE LocId >= ?", (SYNTH_LOC_ID_BASE,))
+        dst.commit()
+    finally:
+        dst.close()
+    if not sqlite_ok(card_db_path):
+        raise RuntimeError(f"还原牌面附加信息后 {card_db_path.name} SQLite 完整性校验失败")
+    return restored
+
+
+def apply_card_extras(
+    card_db_path: Path,
+    show_meta: bool,
+    show_memo: bool,
+    memo_map: dict[str, str] | None = None,
+) -> int:
+    """Reversibly append set/rarity/collector# and/or memo.json notes to card flavor text."""
+    strip_card_extras(card_db_path)
+    active_memo = memo_map if (show_memo and memo_map) else {}
+    if not show_meta and not active_memo:
+        return 0
+
+    dst = sqlite3.connect(card_db_path)
+    injected = 0
+    try:
+        dst.execute(
+            "CREATE TABLE IF NOT EXISTS _mtga_cn_flavor_backup (GrpId INTEGER PRIMARY KEY, OrigFlavorTextId INTEGER NOT NULL)"
+        )
+        rows = dst.execute(
+            """
+            SELECT c.GrpId, c.ExpansionCode, c.Rarity, c.CollectorNumber, c.FlavorTextId,
+                   COALESCE(en.Loc, ''), COALESCE(ja.Loc, ''), COALESCE(fl.Loc, '')
+            FROM Cards c
+            LEFT JOIN Localizations_enUS en ON en.LocId = c.TitleId AND en.Formatted = 1
+            LEFT JOIN Localizations_jaJP ja ON ja.LocId = c.TitleId AND ja.Formatted = 1
+            LEFT JOIN Localizations_jaJP fl ON fl.LocId = c.FlavorTextId AND fl.Formatted = 1
+            WHERE c.IsToken = 0
+            """
+        ).fetchall()
+
+        backup_rows: list[tuple[int, int]] = []
+        loc_rows: list[tuple[int, int, str]] = []
+        card_updates: list[tuple[int, int]] = []
+
+        idx = 0
+        for grp_id, exp_code, rarity, col_num, orig_flavor_id, en_title, ja_title, orig_flavor in rows:
+            parts: list[str] = []
+            if show_meta:
+                exp = (exp_code or "").strip()
+                rar = RARITY_CN.get(int(rarity or 0), str(rarity))
+                num = (col_num or "").strip()
+                meta = f"[{exp} · {rar}" + (f" #{num}]" if num else "]")
+                parts.append(meta)
+
+            if active_memo:
+                en_clean = TAG_RE.sub("", en_title or "").strip().lower()
+                ja_clean = TAG_RE.sub("", ja_title or "").strip().lower()
+                memo_txt = active_memo.get(en_clean) or active_memo.get(ja_clean)
+                if memo_txt:
+                    parts.append(f"备注：{memo_txt}")
+
+            if not parts:
+                continue
+
+            idx += 1
+            new_loc_id = SYNTH_LOC_ID_BASE + idx
+            base_flavor = (orig_flavor or "").strip() if (orig_flavor_id and orig_flavor_id != 1) else ""
+            suffix = "\n".join(parts)
+            combined = f"{base_flavor}\n{suffix}" if base_flavor else suffix
+            plain = TAG_RE.sub("", combined)
+
+            backup_rows.append((int(grp_id), int(orig_flavor_id or 1)))
+            loc_rows.append((new_loc_id, 1, combined))
+            loc_rows.append((new_loc_id, 0, plain))
+            card_updates.append((new_loc_id, int(grp_id)))
+
+        if card_updates:
+            dst.executemany(
+                "INSERT INTO _mtga_cn_flavor_backup (GrpId, OrigFlavorTextId) VALUES (?, ?)",
+                backup_rows,
+            )
+            dst.executemany(
+                "INSERT OR REPLACE INTO Localizations_jaJP (LocId, Formatted, Loc) VALUES (?, ?, ?)",
+                loc_rows,
+            )
+            dst.executemany(
+                "UPDATE Cards SET FlavorTextId=? WHERE GrpId=?",
+                card_updates,
+            )
+            injected = len(card_updates)
+        dst.commit()
+    finally:
+        dst.close()
+    if not sqlite_ok(card_db_path):
+        raise RuntimeError(f"写入牌面附加信息后 {card_db_path.name} SQLite 完整性校验失败")
+    return injected
 
 
 # ---------------------------------------------------------------------------
@@ -1423,6 +1614,15 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
 
         hud.update(48, "正在安装简体中文卡牌库...", targets["card"].name)
         atomic_write_bytes(targets["card"], raw_card_src.read_bytes())
+        cfg = load_config()
+        extra_cnt = apply_card_extras(
+            targets["card"],
+            bool(cfg.get("show_card_meta")),
+            bool(cfg.get("show_card_memo")),
+            load_memo_map(),
+        )
+        if extra_cnt:
+            log(f"已为 {extra_cnt} 张卡牌注入牌面系列/稀有度或自定义备注")
 
         # Extract loc_map from installed loc DB for resources.assets LocLibraryData check
         for idx, (key, prefix) in enumerate(FONT_BUNDLE_KEYS.items()):
@@ -1506,6 +1706,15 @@ def _run_conversion_pipeline(
         hud.update(66, "正在注入牌面汉化文本...", targets["card"].name)
     card_changed = inject_card_db(win_card_bytes, targets["card"])
     log(f"卡牌文本注入更新 {card_changed} 行")
+    cfg = load_config()
+    extra_cnt = apply_card_extras(
+        targets["card"],
+        bool(cfg.get("show_card_meta")),
+        bool(cfg.get("show_card_memo")),
+        load_memo_map(),
+    )
+    if extra_cnt:
+        log(f"已为 {extra_cnt} 张卡牌注入牌面系列/稀有度或自定义备注")
 
     for idx, key in enumerate(("field_font", "material_settings", "fonts")):
         pct = 74 + idx * 4
@@ -1616,6 +1825,27 @@ def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) 
         raise
     finally:
         LOCK_FILE.unlink(missing_ok=True)
+
+
+def cmd_apply_card_extras(gi: GameInstall, relaunch: bool = False) -> None:
+    targets = current_target_files(gi)
+    card_db = targets.get("card")
+    if card_db is None or not card_db.is_file():
+        raise SystemExit("未找到本地卡牌数据库 Raw_CardDatabase，请先启动一次游戏完成资源下载。")
+
+    was_running = bool(mtga_pids())
+    if was_running:
+        stop_game()
+
+    cfg = load_config()
+    show_meta = bool(cfg.get("show_card_meta"))
+    show_memo = bool(cfg.get("show_card_memo"))
+    memo_map = load_memo_map()
+    count = apply_card_extras(card_db, show_meta=show_meta, show_memo=show_memo, memo_map=memo_map)
+    log(f"apply-card-extras 完成: show_meta={show_meta}, show_memo={show_memo}, updated={count}")
+
+    if was_running or relaunch:
+        launch_game(gi)
 
 
 def cmd_rollback(gi: GameInstall, backup_dir_arg: str | None) -> None:
@@ -1835,9 +2065,34 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
                 g = mats["Font_Title - GlowOrange"]
                 assert g["_GlowOuter"] == 0.0 and g["_GlowPower"] == 0.0 and g["_TextureWidth"] == 2048.0
 
+        # Also test reversible card meta + memo injection & strip rollback in sandbox DB
+        sample_memo = {"lightning bolt": "测试直伤备注"}
+        injected_cnt = apply_card_extras(targets["card"], show_meta=True, show_memo=True, memo_map=sample_memo)
+        assert injected_cnt > 20000, f"apply_card_extras too small: {injected_cnt}"
+        assert sqlite_ok(targets["card"]), "card quick_check failed after apply_card_extras"
+        con_e = connect_ro(targets["card"])
+        bolt_row = con_e.execute(
+            """
+            SELECT fl.Loc FROM Cards c
+            JOIN Localizations_enUS en ON en.LocId = c.TitleId AND en.Formatted = 1
+            JOIN Localizations_jaJP fl ON fl.LocId = c.FlavorTextId AND fl.Formatted = 1
+            WHERE en.Loc = 'Lightning Bolt' AND c.IsToken = 0 LIMIT 1
+            """
+        ).fetchone()
+        con_e.close()
+        assert bolt_row and "[" in bolt_row[0] and "备注：测试直伤备注" in bolt_row[0], f"unexpected bolt flavor: {bolt_row}"
+
+        restored_cnt = strip_card_extras(targets["card"])
+        assert restored_cnt > 20000, f"strip_card_extras restore count too small: {restored_cnt}"
+        con_s = connect_ro(targets["card"])
+        leftover = con_s.execute("SELECT COUNT(*) FROM Localizations_jaJP WHERE LocId >= ?", (SYNTH_LOC_ID_BASE,)).fetchone()[0]
+        con_s.close()
+        assert leftover == 0, f"leftover synthetic LocIds after strip: {leftover}"
+
         print(
             f"PIPELINE TEST PASSED: remote_sha256={remote['sha256']}, "
-            f"card_f1_zh={f1_zh}/{f1_total}, loc_lib_cjk={loc_lib_cjk}, all bundle CRCs + dynamic Chinese fallbacks + prefab glow/shadow cleanup verified."
+            f"card_f1_zh={f1_zh}/{f1_total}, loc_lib_cjk={loc_lib_cjk}, "
+            f"card_extras_roundtrip={injected_cnt}->{restored_cnt}, all bundle CRCs + dynamic Chinese fallbacks + prefab glow/shadow cleanup verified."
         )
 
 
@@ -1900,6 +2155,8 @@ def main(argv: list[str]) -> None:
         cmd_watch(gi)
     elif cmd == "check-and-prompt":
         cmd_check_and_prompt(gi, relaunch=relaunch)
+    elif cmd == "apply-card-extras":
+        cmd_apply_card_extras(gi, relaunch=relaunch)
     elif cmd == "rollback":
         cmd_rollback(gi, args[0] if args else None)
     else:

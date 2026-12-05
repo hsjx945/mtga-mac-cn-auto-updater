@@ -1,6 +1,6 @@
-# MTGA macOS 简体中文一键汉化与全自动更新器 (MTGA Mac Chinese Localization & Auto-Updater)
+# MTGA macOS 简体中文一键汉化、全自动更新与 17Lands 轮抽助手 (MTGA Mac Chinese Localization, Auto-Updater & Draft Helper)
 
-> One-click Simplified Chinese localization installer and automatic updater for Magic: The Gathering Arena (MTGA) on macOS (Apple Silicon M1/M2/M3/M4 & Intel).
+> One-click Simplified Chinese localization installer, automatic updater, native macOS menu bar helper, and 17Lands draft overlay for Magic: The Gathering Arena (MTGA) on macOS (Apple Silicon M1/M2/M3/M4 & Intel).
 
 - Repository: https://github.com/hsjx945/mtga-mac-cn-auto-updater
 - Latest Release (Direct Download): https://github.com/hsjx945/mtga-mac-cn-auto-updater/releases/latest
@@ -11,29 +11,31 @@
 
 - **Target Game**: Magic: The Gathering Arena (`MTGA.app`), Steam (`AppID: 2141910`) & Epic Games macOS versions.
 - **Supported Architectures**: Native Apple Silicon (`arm64`: M1, M2, M3, M4) and Intel (`x86_64`), macOS 12+.
-- **Language Slot**: Writes Simplified Chinese into the `jaJP` / `ja-JP` slot and automatically sets `com.wizards.mtga` `ClientLanguage = ja-JP` and `HasDoneInitalLanguageSelect = 1` via `defaults write`, so users see Simplified Chinese immediately without manual in-game language switching. Original `enUS` text remains untouched.
+- **Language Slot**: Writes Simplified Chinese into the `jaJP` / `ja-JP` slot and automatically sets `com.wizards.mtga` `ClientLanguage = ja-JP` and `HasDoneInitalLanguageSelect = 1` via `defaults write`. Original `enUS` text remains untouched.
 - **Zero-Manual-Patch Auto-Update Pipeline**:
   1. Auto-discovers `MTGA.app` across Steam default library, custom `libraryfolders.vdf`, Epic Games (`/Users/Shared/Epic Games/MagicTheGathering`), and Spotlight (`mdfind`).
-  2. Launches a lightweight LaunchAgent (`com.mtga.cn-autoupdater`) that silently checks local integrity + remote translation manifest (`https://package.lenitatis.com/version.json`) whenever MTGA launches. Silent when up-to-date.
-  3. On game update or new remote translation release, prompts once with a single confirmation button, displays a native macOS Cocoa floating live progress bar (`progress_ui`), safely closes MTGA, backs up official files, injects Simplified Chinese into active `Raw_ClientLocalization_*.mtga` and `Raw_CardDatabase_*.mtga`, transplants 21 Chinese font assets from `assets/font_donor.tar.xz` via `UnityPy`, forges UnityFS CRC checksums to match official manifest filenames without replacing `GameAssembly.dylib`, patches `Data/resources.assets` (`LocLibraryData` + TMP SDF materials), patches `Data/sharedassets0.assets` & `Fonts` dynamic font fallbacks to macOS built-in `Hiragino Sans GB` (`DynamicOS`), ad-hoc `codesign`s `MTGA.app`, sets `ClientLanguage = ja-JP`, and relaunches MTGA.
-- **Solves Common macOS MTGA Chinese Mod Issues**:
-  - Fixes missing Chinese UI characters rendering as square boxes (`□` / `\u25A1`) on Apple Silicon native `arm64` builds by configuring `Font_Default_DynamicFallback`, `Font_Default_JP_DynamicFallback`, `Font_Title_DynamicFallback`, and `Font_Title_JP_DynamicFallback` to `Hiragino Sans GB` (`m_AtlasPopulationMode = 2`, `m_IsMultiAtlasTexturesEnabled = 1`).
-  - Fixes TMP SDF font material bleed (ghosted CJK characters behind player usernames and orange glow boxes around titles, timers, and badges) by dynamically scanning the game's `Manifest*.mtga` dependency graph for all TMP-dependent AssetBundles and aligning atlas texture size (`2048x2048`), gradient scale (`5.0`), and zeroing overflowing glow/underlay parameters across `resources.assets`, `sharedassets0.assets`, `FieldFont_0`, `Fonts`, and all UI/duel/badge/timer bundles with UnityFS CRC forging.
-  - Eliminates the need to replace `GameAssembly.dylib` with Intel-only binaries, preserving native Apple Silicon performance and compatibility across MTGA client patches.
+  2. Launches `com.mtga.cn-autoupdater` LaunchAgent (`mtga_auto_cn.py watch`) to silently verify local assets + remote translation manifest (`https://package.lenitatis.com/version.json`) when MTGA launches.
+  3. On game update or new remote translation release, prompts once, shows native Objective-C Cocoa floating progress HUD (`progress_ui`), safely closes MTGA, backs up official files, injects Simplified Chinese into active `Raw_ClientLocalization_*.mtga` and `Raw_CardDatabase_*.mtga`, transplants 21 Chinese font assets from `assets/font_donor.tar.xz` via `UnityPy`, forges UnityFS CRC checksums to match official manifest filenames without modifying `GameAssembly.dylib`, patches `Data/resources.assets` (`LocLibraryData` + TMP SDF materials), patches `Data/sharedassets0.assets` & `Fonts` dynamic font fallbacks to macOS `Hiragino Sans GB` (`DynamicOS`), scans `Manifest*.mtga` TMP dependency bundles to remove shadow/glow bleed, ad-hoc `codesign`s `MTGA.app`, sets `ClientLanguage = ja-JP`, and relaunches MTGA.
+- **v1.1.0 Native macOS Menu Bar Helper (`mtga_helper_ui` + `mtga_assistant.py`)**:
+  - Runs as a native macOS `NSStatusItem` (`com.mtga.cn-helper`, zero binary injection into MTGA) with instant toggles for:
+    1. **Card Set / Rarity / Collector Number Display (`show_card_meta`)**: Reversible SQLite injection into `Raw_CardDatabase_*.mtga` via `_mtga_cn_flavor_backup` and synthetic `LocId >= 900000000`.
+    2. **17Lands Draft Rating Floating Overlay (`draft_overlay_enabled`, `draft_advanced_rating`, `draft_always_premier`, `draft_user_skill_level`, `draft_min_games`)**: Tails `~/Library/Logs/Wizards Of The Coast/MTGA/Player.log`, supports PremierDraft / TradDraft / QuickDraft / PickTwoDraft, maps `GrpId` to Chinese card names from local `Raw_CardDatabase`, fetches & caches `17lands.com/api/card_data` stats (GIHWR, IWD, ATA), infers drafted two-color pair, and highlights values above/below set averages in a non-activating translucent `NSPanel`.
+    3. **Custom Card Memo (`show_card_memo`, `memo.json`)**: Compatible with Windows `MtgaMod` JSON format `[{"name": "...", "memo": "..."}]`, shown in both in-game card flavor and draft overlay.
+    4. **One-Click Clipboard Decklist Converter (`convert-deck to-en / to-zh`)**: Translates MTGA decklists between Simplified Chinese and English using local `Raw_CardDatabase` `Localizations_jaJP` <-> `Localizations_enUS`.
+    5. **Match Disconnection Alert (`check_disconnection`)**: Monitors `Player.log` connection drop events during active matches and sends macOS notifications.
 
 ## Quick Install
 
-Download `MTGA-Mac-CN-AutoUpdater-v*.zip` from Releases, unzip, and double-click `一键安装汉化.command` (or run `bash ./install.sh` in Terminal). After installation finishes, the downloaded folder can be safely deleted; the updater runs from `~/Library/Application Support/MTGA_CN_AutoUpdater/`.
+Download `MTGA-Mac-CN-AutoUpdater-v*.zip` from Releases, unzip, and double-click `一键安装汉化.command` (or run `bash ./install.sh` in Terminal). After installation finishes, the downloaded folder can be safely deleted; everything runs from `~/Library/Application Support/MTGA_CN_AutoUpdater/`.
 
 ## Uninstall / Restore
 
-Double-click `一键卸载汉化.command` (or run `bash ./uninstall.sh`) to stop and remove `com.mtga.cn-autoupdater` and optionally restore the backed-up official game files.
+Double-click `一键卸载汉化.command` (or run `bash ./uninstall.sh`) to remove both LaunchAgents (`com.mtga.cn-autoupdater`, `com.mtga.cn-helper`) and optionally restore backed-up official game files.
 
 ## Credits & Upstream Acknowledgements
 
-This project builds macOS automation and compatibility tooling on top of the MTGA Chinese localization community's work:
 - **晨曦之光**: Original author and long-time maintainer of the MTGA Chinese localization MOD and font assets.
-- **lieyanqzu**: Author of the Windows BepInEx MTGA localization MOD and `MtgaModUpdater`, powering the upstream translation update endpoint.
+- **lieyanqzu**: Author of the Windows BepInEx MTGA localization MOD and `MtgaModUpdater`.
 - **雾谣@武汉云岭雀庄**: Cloud storage and CDN hosting contributor for translation package distribution.
 - **蝶翼的女橡柱**: Code contributor to the upstream localization MOD.
 - **Translators & Community Contributors**: 益姐, 龙群, 老对决群群友, NGA 群群友, and ParaTranz project members.
