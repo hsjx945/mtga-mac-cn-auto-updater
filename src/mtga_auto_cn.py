@@ -74,6 +74,15 @@ RARITY_CN: dict[int, str] = {
     5: "秘稀(M)",
 }
 
+RARITY_SHORT_CN: dict[int, str] = {
+    0: "特殊",
+    1: "基本地",
+    2: "普通",
+    3: "非普通",
+    4: "稀有",
+    5: "秘稀",
+}
+
 REMOTE_VERSION_URL = "https://package.lenitatis.com/version.json"
 STEAM_APP_ID = "2141910"
 FALLBACK_UNITY_VERSION = "6000.3.14f1"
@@ -696,14 +705,26 @@ def strip_card_extras(card_db_path: Path) -> int:
             )
         }
         if "_mtga_cn_card_extras_backup" in tables:
-            dst.execute(
-                """
-                UPDATE Cards
-                SET AbilityIds = (SELECT OrigAbilityIds FROM _mtga_cn_card_extras_backup b WHERE b.GrpId = Cards.GrpId),
-                    FlavorTextId = (SELECT OrigFlavorTextId FROM _mtga_cn_card_extras_backup b WHERE b.GrpId = Cards.GrpId)
-                WHERE GrpId IN (SELECT GrpId FROM _mtga_cn_card_extras_backup)
-                """
-            )
+            cols = {r[1] for r in dst.execute("PRAGMA table_info(_mtga_cn_card_extras_backup)")}
+            if "OrigArtistCredit" in cols:
+                dst.execute(
+                    """
+                    UPDATE Cards
+                    SET AbilityIds = (SELECT OrigAbilityIds FROM _mtga_cn_card_extras_backup b WHERE b.GrpId = Cards.GrpId),
+                        FlavorTextId = (SELECT OrigFlavorTextId FROM _mtga_cn_card_extras_backup b WHERE b.GrpId = Cards.GrpId),
+                        ArtistCredit = (SELECT OrigArtistCredit FROM _mtga_cn_card_extras_backup b WHERE b.GrpId = Cards.GrpId)
+                    WHERE GrpId IN (SELECT GrpId FROM _mtga_cn_card_extras_backup)
+                    """
+                )
+            else:
+                dst.execute(
+                    """
+                    UPDATE Cards
+                    SET AbilityIds = (SELECT OrigAbilityIds FROM _mtga_cn_card_extras_backup b WHERE b.GrpId = Cards.GrpId),
+                        FlavorTextId = (SELECT OrigFlavorTextId FROM _mtga_cn_card_extras_backup b WHERE b.GrpId = Cards.GrpId)
+                    WHERE GrpId IN (SELECT GrpId FROM _mtga_cn_card_extras_backup)
+                    """
+                )
             restored += dst.total_changes
             dst.execute("DROP TABLE _mtga_cn_card_extras_backup")
 
@@ -737,7 +758,7 @@ def apply_card_extras(
     show_memo: bool,
     memo_map: dict[str, str] | None = None,
 ) -> int:
-    """Reversibly append set/rarity/collector# and/or memo.json notes directly on card face (AbilityIds, fallback FlavorTextId)."""
+    """Render set/rarity/collector# cleanly in bottom ArtistCredit bar (leaving AbilityIds untouched) and memo notes in FlavorTextId."""
     strip_card_extras(card_db_path)
     active_memo = memo_map if (show_memo and memo_map) else {}
     if not show_meta and not active_memo:
@@ -748,7 +769,7 @@ def apply_card_extras(
     try:
         dst.execute(
             "CREATE TABLE IF NOT EXISTS _mtga_cn_card_extras_backup "
-            "(GrpId INTEGER PRIMARY KEY, OrigAbilityIds TEXT, OrigFlavorTextId INTEGER NOT NULL)"
+            "(GrpId INTEGER PRIMARY KEY, OrigAbilityIds TEXT, OrigFlavorTextId INTEGER NOT NULL, OrigArtistCredit TEXT)"
         )
         ja_loc: dict[int, str] = {
             int(lid): (txt or "")
@@ -760,99 +781,70 @@ def apply_card_extras(
         }
 
         rows = dst.execute(
-            "SELECT GrpId, ExpansionCode, Rarity, CollectorNumber, TitleId, AbilityIds, FlavorTextId "
+            "SELECT GrpId, ExpansionCode, Rarity, CollectorNumber, TitleId, AbilityIds, FlavorTextId, ArtistCredit "
             "FROM Cards WHERE IsToken = 0"
         ).fetchall()
 
-        backup_rows: list[tuple[int, str | None, int]] = []
+        backup_rows: list[tuple[int, str | None, int, str | None]] = []
         ja_inserts: list[tuple[int, int, str]] = []
         en_inserts: list[tuple[int, int, str]] = []
         card_updates: list[tuple[str | None, int, int]] = []
 
         idx = 0
-        for grp_id, exp_code, rarity, col_num, title_id, orig_ab, orig_flavor_id in rows:
-            parts: list[str] = []
+        for grp_id, exp_code, rarity, col_num, title_id, orig_ab, orig_flavor_id, orig_artist in rows:
+            new_artist = orig_artist
             if show_meta:
                 exp = (exp_code or "").strip()
-                rar = RARITY_CN.get(int(rarity or 0), str(rarity))
+                rar = RARITY_SHORT_CN.get(int(rarity or 0), str(rarity))
                 num = (col_num or "").strip()
-                meta = f"[{exp} · {rar}" + (f" #{num}]" if num else "]")
-                parts.append(f"<size=80%><i>{meta}</i></size>")
+                tag = f"{exp} {rar}" + (f" #{num}" if num else "")
+                orig_artist_clean = (orig_artist or "").strip()
+                new_artist = f"{tag} · {orig_artist_clean}" if orig_artist_clean else tag
 
+            new_flavor_id = int(orig_flavor_id or 1)
             if active_memo:
                 t_id = int(title_id or 0)
                 en_clean = TAG_RE.sub("", en_loc.get(t_id, "")).strip().lower()
                 ja_clean = TAG_RE.sub("", ja_loc.get(t_id, "")).strip().lower()
                 memo_txt = active_memo.get(en_clean) or active_memo.get(ja_clean)
                 if memo_txt:
-                    parts.append(f"<size=82%><i>备注：{memo_txt}</i></size>")
+                    idx += 1
+                    new_loc_id = SYNTH_LOC_ID_BASE + idx
+                    orig_fl = int(orig_flavor_id or 1)
+                    base_ja = ja_loc.get(orig_fl, "").strip() if orig_fl != 1 else ""
+                    base_en = en_loc.get(orig_fl, "").strip() if orig_fl != 1 else ""
+                    memo_rich = f"<i>备注：{memo_txt}</i>"
+                    combined_ja = f"{base_ja}\n{memo_rich}" if base_ja else memo_rich
+                    plain_ja = TAG_RE.sub("", combined_ja)
 
-            if not parts:
-                continue
+                    ja_inserts.append((new_loc_id, 1, combined_ja))
+                    ja_inserts.append((new_loc_id, 0, plain_ja))
+                    if base_en:
+                        en_inserts.append((new_loc_id, 1, base_en))
+                        en_inserts.append((new_loc_id, 0, TAG_RE.sub("", base_en)))
+                    new_flavor_id = new_loc_id
 
-            rich_suffix = "\n".join(parts)
-
-            # Prefer the last non-empty AbilityIds entry so info renders directly inside the rules box
-            target_pair_idx = -1
-            orig_pairs = [p for p in (orig_ab or "").split(",") if p]
-            for pi in range(len(orig_pairs) - 1, -1, -1):
-                part = orig_pairs[pi]
-                if ":" not in part:
-                    continue
-                try:
-                    _, lid_str = part.split(":", 1)
-                    lid = int(lid_str)
-                except ValueError:
-                    continue
-                if lid > 1 and (ja_loc.get(lid, "").strip() or en_loc.get(lid, "").strip()):
-                    target_pair_idx = pi
-                    break
-
-            idx += 1
-            new_loc_id = SYNTH_LOC_ID_BASE + idx
-            new_ab = orig_ab
-            new_flavor_id = int(orig_flavor_id or 1)
-
-            if target_pair_idx >= 0:
-                aid_str, lid_str = orig_pairs[target_pair_idx].split(":", 1)
-                orig_lid = int(lid_str)
-                orig_pairs[target_pair_idx] = f"{aid_str}:{new_loc_id}"
-                new_ab = ",".join(orig_pairs)
-                base_ja = (ja_loc.get(orig_lid) or en_loc.get(orig_lid) or "").strip()
-                base_en = en_loc.get(orig_lid, "").strip()
-            else:
-                orig_fl = int(orig_flavor_id or 1)
-                new_flavor_id = new_loc_id
-                base_ja = ja_loc.get(orig_fl, "").strip() if orig_fl != 1 else ""
-                base_en = en_loc.get(orig_fl, "").strip() if orig_fl != 1 else ""
-
-            combined_ja = f"{base_ja}\n{rich_suffix}" if base_ja else rich_suffix
-            plain_ja = TAG_RE.sub("", combined_ja)
-
-            backup_rows.append((int(grp_id), orig_ab, int(orig_flavor_id or 1)))
-            ja_inserts.append((new_loc_id, 1, combined_ja))
-            ja_inserts.append((new_loc_id, 0, plain_ja))
-            if base_en:
-                en_inserts.append((new_loc_id, 1, base_en))
-                en_inserts.append((new_loc_id, 0, TAG_RE.sub("", base_en)))
-            card_updates.append((new_ab, new_flavor_id, int(grp_id)))
+            if new_artist != orig_artist or new_flavor_id != int(orig_flavor_id or 1):
+                backup_rows.append((int(grp_id), orig_ab, int(orig_flavor_id or 1), orig_artist))
+                card_updates.append((new_artist, new_flavor_id, int(grp_id)))
 
         if card_updates:
             dst.executemany(
-                "INSERT INTO _mtga_cn_card_extras_backup (GrpId, OrigAbilityIds, OrigFlavorTextId) VALUES (?, ?, ?)",
+                "INSERT INTO _mtga_cn_card_extras_backup (GrpId, OrigAbilityIds, OrigFlavorTextId, OrigArtistCredit) VALUES (?, ?, ?, ?)",
                 backup_rows,
             )
-            dst.executemany(
-                "INSERT OR REPLACE INTO Localizations_jaJP (LocId, Formatted, Loc) VALUES (?, ?, ?)",
-                ja_inserts,
-            )
+            if ja_inserts:
+                dst.executemany(
+                    "INSERT OR REPLACE INTO Localizations_jaJP (LocId, Formatted, Loc) VALUES (?, ?, ?)",
+                    ja_inserts,
+                )
             if en_inserts:
                 dst.executemany(
                     "INSERT OR REPLACE INTO Localizations_enUS (LocId, Formatted, Loc) VALUES (?, ?, ?)",
                     en_inserts,
                 )
             dst.executemany(
-                "UPDATE Cards SET AbilityIds=?, FlavorTextId=? WHERE GrpId=?",
+                "UPDATE Cards SET ArtistCredit=?, FlavorTextId=? WHERE GrpId=?",
                 card_updates,
             )
             injected = len(card_updates)
@@ -2127,32 +2119,40 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
                 g = mats["Font_Title - GlowOrange"]
                 assert g["_GlowOuter"] == 0.0 and g["_GlowPower"] == 0.0 and g["_TextureWidth"] == 2048.0
 
-        # Also test reversible card meta + memo injection & strip rollback in sandbox DB
+        # Also test reversible card meta (ArtistCredit) + memo (FlavorTextId) injection & strip rollback in sandbox DB
         sample_memo = {"lightning bolt": "测试直伤备注"}
         injected_cnt = apply_card_extras(targets["card"], show_meta=True, show_memo=True, memo_map=sample_memo)
         assert injected_cnt > 20000, f"apply_card_extras too small: {injected_cnt}"
         assert sqlite_ok(targets["card"]), "card quick_check failed after apply_card_extras"
         con_e = connect_ro(targets["card"])
-        bolt_ab = con_e.execute(
+        bolt_row = con_e.execute(
             """
-            SELECT c.AbilityIds FROM Cards c
+            SELECT c.ArtistCredit, c.AbilityIds, fl.Loc
+            FROM Cards c
             JOIN Localizations_enUS en ON en.LocId = c.TitleId AND en.Formatted = 1
+            LEFT JOIN Localizations_jaJP fl ON fl.LocId = c.FlavorTextId AND fl.Formatted = 1
             WHERE en.Loc = 'Lightning Bolt' AND c.IsToken = 0 LIMIT 1
             """
         ).fetchone()
-        assert bolt_ab and bolt_ab[0], f"missing Bolt AbilityIds: {bolt_ab}"
-        last_lid = int(bolt_ab[0].split(",")[-1].split(":")[1])
-        bolt_text = con_e.execute("SELECT Loc FROM Localizations_jaJP WHERE LocId=? AND Formatted=1", (last_lid,)).fetchone()
         con_e.close()
-        assert bolt_text and "[" in bolt_text[0] and "备注：测试直伤备注" in bolt_text[0], f"unexpected bolt text: {bolt_text}"
+        assert bolt_row and " · " in (bolt_row[0] or ""), f"unexpected bolt ArtistCredit: {bolt_row}"
+        assert bolt_row[2] and "备注：测试直伤备注" in bolt_row[2], f"unexpected bolt memo flavor: {bolt_row}"
 
         restored_cnt = strip_card_extras(targets["card"])
         assert restored_cnt > 20000, f"strip_card_extras restore count too small: {restored_cnt}"
         con_s = connect_ro(targets["card"])
         leftover_ja = con_s.execute("SELECT COUNT(*) FROM Localizations_jaJP WHERE LocId >= ?", (SYNTH_LOC_ID_BASE,)).fetchone()[0]
         leftover_en = con_s.execute("SELECT COUNT(*) FROM Localizations_enUS WHERE LocId >= ?", (SYNTH_LOC_ID_BASE,)).fetchone()[0]
+        bolt_restored = con_s.execute(
+            """
+            SELECT c.ArtistCredit FROM Cards c
+            JOIN Localizations_enUS en ON en.LocId = c.TitleId AND en.Formatted = 1
+            WHERE en.Loc = 'Lightning Bolt' AND c.IsToken = 0 LIMIT 1
+            """
+        ).fetchone()
         con_s.close()
         assert leftover_ja == 0 and leftover_en == 0, f"leftover synthetic LocIds after strip: ja={leftover_ja}, en={leftover_en}"
+        assert bolt_restored and " · " not in (bolt_restored[0] or ""), f"ArtistCredit not restored: {bolt_restored}"
 
         print(
             f"PIPELINE TEST PASSED: remote_sha256={remote['sha256']}, "
