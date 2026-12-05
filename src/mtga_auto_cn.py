@@ -536,10 +536,34 @@ def set_game_language_japanese() -> None:
 # ---------------------------------------------------------------------------
 
 
+def latest_manifests(downloads_dir: Path) -> list[Path]:
+    """Return ONLY the newest main Manifest_*.mtga and newest Manifest_Localization_*.mtga by mtime."""
+    loc_manifests = sorted(
+        downloads_dir.glob("Manifest_Localization_*.mtga"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    main_manifests = sorted(
+        [
+            p
+            for p in downloads_dir.glob("Manifest_*.mtga")
+            if not p.name.startswith(("Manifest_Localization_", "Manifest_Audio_"))
+        ],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    out: list[Path] = []
+    if main_manifests:
+        out.append(main_manifests[0])
+    if loc_manifests:
+        out.append(loc_manifests[0])
+    return out
+
+
 def manifest_matches(downloads_dir: Path, prefix: str) -> list[str]:
     pattern = re.compile(rf"{re.escape(prefix)}[0-9a-fA-F\-]+\.mtga")
     found: list[str] = []
-    for manifest in sorted(downloads_dir.glob("Manifest*.mtga")):
+    for manifest in latest_manifests(downloads_dir):
         try:
             text = manifest.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -548,6 +572,17 @@ def manifest_matches(downloads_dir: Path, prefix: str) -> list[str]:
             if name not in found:
                 found.append(name)
     return found
+
+
+def active_manifest_signature(downloads_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    sig: list[tuple[str, int, int]] = []
+    for p in latest_manifests(downloads_dir):
+        try:
+            st = p.stat()
+            sig.append((p.name, int(st.st_mtime), int(st.st_size)))
+        except OSError:
+            continue
+    return tuple(sig)
 
 
 def resolve_manifest_file(downloads_dir: Path, subdir: str, prefix: str) -> Path | None:
@@ -609,6 +644,23 @@ def looks_chinese(path: Path) -> bool:
     if cjk < 1000:
         return False
     return kana / (kana + cjk) < 0.02
+
+
+def card_db_looks_chinese(path: Path) -> bool:
+    con = connect_ro(path)
+    try:
+        rows = con.execute(
+            "SELECT Loc FROM Localizations_jaJP WHERE Formatted=1 AND Loc IS NOT NULL AND length(Loc) > 10 LIMIT 500"
+        ).fetchall()
+    finally:
+        con.close()
+    kana = cjk = 0
+    for (text,) in rows:
+        kana += len(KANA_RE.findall(text or ""))
+        cjk += len(CJK_RE.findall(text or ""))
+    if cjk < 500:
+        return False
+    return kana / (kana + cjk) < 0.05
 
 
 def is_chinese_text(text: str | None) -> bool:
@@ -1044,18 +1096,23 @@ DYNAMIC_FALLBACK_SPECS: dict[str, list[tuple[bytes, bytes]]] = {
 }
 
 
+def _monobehaviour_name(obj) -> str:
+    raw = obj.get_raw_data()
+    if len(raw) < 36:
+        return ""
+    nlen = struct.unpack_from("<I", raw, 28)[0]
+    if 0 < nlen < 200 and 32 + nlen <= len(raw):
+        return raw[32 : 32 + nlen].decode("utf-8", errors="ignore")
+    return ""
+
+
 def patch_dynamic_fallbacks(env) -> int:
     patched = 0
     for obj in env.objects:
         if obj.type.name != "MonoBehaviour":
             continue
         raw = obj.get_raw_data()
-        if len(raw) < 36:
-            continue
-        nlen = struct.unpack_from("<I", raw, 28)[0]
-        if nlen == 0 or nlen > 100 or 32 + nlen > len(raw):
-            continue
-        name = raw[32 : 32 + nlen].decode("utf-8", errors="ignore")
+        name = _monobehaviour_name(obj)
         replacements = DYNAMIC_FALLBACK_SPECS.get(name)
         if not replacements:
             continue
@@ -1111,7 +1168,15 @@ def discover_tmp_font_bundles(downloads_dir: Path) -> list[Path]:
     ab_dir = downloads_dir / "AssetBundle"
     if not ab_dir.is_dir():
         return []
-    manifests = sorted(downloads_dir.glob("Manifest_*.mtga"), key=lambda p: p.stat().st_size, reverse=True)
+    manifests = sorted(
+        [
+            p
+            for p in downloads_dir.glob("Manifest_*.mtga")
+            if not p.name.startswith(("Manifest_Localization_", "Manifest_Audio_"))
+        ],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
     discovered: list[Path] = []
     seen: set[str] = set()
     core_prefixes = tuple(FONT_BUNDLE_KEYS.values())
@@ -1279,10 +1344,17 @@ def patch_font_bundle(official_bundle_path: Path, bundle_key: str, donor_dir: Pa
     by_type_name: dict[tuple[str, str], list] = {}
     for o in env.objects:
         if o.type.name in ("Texture2D", "Material", "MonoBehaviour", "Font"):
-            try:
-                nm = getattr(o.read(), "m_Name", "")
-            except Exception:
-                nm = ""
+            nm = ""
+            if o.type.name == "MonoBehaviour":
+                try:
+                    nm = _monobehaviour_name(o)
+                except Exception:
+                    nm = ""
+            if not nm:
+                try:
+                    nm = getattr(o.read(), "m_Name", "")
+                except Exception:
+                    nm = ""
             by_type_name.setdefault((o.type.name, nm), []).append(o)
 
     replaced = 0
@@ -1336,11 +1408,11 @@ def patch_resources_assets(official_resources_path: Path, loc_map: dict[str, str
                     new_translations = []
                     for t in translations:
                         lang = t.get("Language")
-                        if lang == "en-US":
-                            new_translations.append(t)
-                        elif lang == "ja-JP":
+                        if lang == "ja-JP":
                             new_translations.append({"Language": "ja-JP", "Translation": zh})
                             loc_updated += 1
+                        else:
+                            new_translations.append(t)
                     if not any(t.get("Language") == "ja-JP" for t in new_translations):
                         new_translations.append({"Language": "ja-JP", "Translation": zh})
                         loc_updated += 1
@@ -1484,6 +1556,25 @@ def backup_files(files: dict[str, Path], stamp: str) -> tuple[Path, list[tuple[P
     return bdir, records
 
 
+def prune_old_backups(keep_recent: int = 2) -> int:
+    """Keep official-* backups forever, and prune older rolling backups beyond keep_recent."""
+    if not BACKUPS_DIR.is_dir():
+        return 0
+    rolling = [
+        p
+        for p in BACKUPS_DIR.iterdir()
+        if p.is_dir() and not p.name.startswith("official-")
+    ]
+    rolling.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    removed = 0
+    for old_dir in rolling[keep_recent:]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+        removed += 1
+    if removed:
+        log(f"已清理 {removed} 份过期临时备份（保留官方原版备份与最近 {keep_recent} 次更新备份）")
+    return removed
+
+
 def atomic_write_bytes(dest: Path, data: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".updating")
@@ -1560,14 +1651,20 @@ def check_update_status(gi: GameInstall, check_remote: bool = True) -> dict:
         reasons.append(f"游戏 {version} 的本地资源尚未下载完毕")
     else:
         if not looks_chinese(loc):
-            reasons.append(f"当前语言库为官方原文（未汉化）")
+            reasons.append("当前语言库为官方原文（未汉化）")
         elif enus_cjk_rows(loc) > ENUS_CJK_LIMIT:
             reasons.append("英文底本异常，需要重新注入")
+        if not card_db_looks_chinese(card):
+            reasons.append("当前卡牌库为官方原文（未汉化）")
 
     if state.get("game_version") and state.get("game_version") != version:
         reasons.append(f"游戏已从 {state['game_version']} 更新至 {version}")
 
     recorded = state.get("patched_files", {})
+    rec_card = recorded.get("card")
+    if card is not None and rec_card and rec_card.get("name") != card.name:
+        reasons.append(f"卡牌库已更新为 {card.name}")
+
     for key in ("field_font", "material_settings", "fonts", "resources", "sharedassets0"):
         p = targets.get(key)
         if p is None:
@@ -1602,6 +1699,7 @@ def check_update_status(gi: GameInstall, check_remote: bool = True) -> dict:
         "loc_file": loc.name if loc else None,
         "card_file": card.name if card else None,
         "loc_is_chinese": bool(loc and looks_chinese(loc)),
+        "card_is_chinese": bool(card and card_db_looks_chinese(card)),
         "remote": remote,
         "local_remote_sha256": state.get("remote_sha256"),
         "needs_update": bool(reasons),
@@ -1619,7 +1717,7 @@ def cmd_status(gi: GameInstall) -> None:
     print(f"游戏目录: {info['game_dir']} ({info['launcher']})")
     print(f"游戏版本: {info['version']}")
     print(f"语言库:   {info['loc_file']} -> {'简体中文' if info['loc_is_chinese'] else '非简体中文'}")
-    print(f"卡牌库:   {info['card_file']}")
+    print(f"卡牌库:   {info['card_file']} -> {'简体中文' if info['card_is_chinese'] else '非简体中文'}")
     print(f"本地汉化 SHA-256: {info['local_remote_sha256'] or '未记录'}")
     if info["remote"]:
         print(f"远端最新 SHA-256: {info['remote']['sha256']}")
@@ -1727,6 +1825,7 @@ def cmd_install_mac_pack(gi: GameInstall, pack_dir: Path, record_remote_sha: boo
             if rem:
                 remote_sha = rem["sha256"]
         record_patched_state(gi, remote_sha, f"mac-pack:{pack.name}", modified_prefabs=modified_prefabs)
+        prune_old_backups(keep_recent=2)
         hud.finish("汉化包安装完成！", f"已成功汉化《万智牌竞技场》{game_version(gi)}")
     except BaseException as exc:
         if records:
@@ -1865,6 +1964,7 @@ def cmd_auto_update(gi: GameInstall, relaunch: bool, use_ui: bool, force: bool) 
         set_game_language_japanese()
 
         record_patched_state(gi, remote["sha256"], f"remote:{remote['sha256']}", modified_prefabs=modified_prefabs)
+        prune_old_backups(keep_recent=2)
 
         if relaunch:
             hud.update(98, "正在重新打开《万智牌竞技场》...", "已自动切换为简体中文显示，无需手动设置")
@@ -1932,9 +2032,51 @@ def cmd_rollback(gi: GameInstall, backup_dir_arg: str | None) -> None:
     log("官方文件已还原并完成重签名。")
 
 
+def downloads_settled(gi: GameInstall, quiet_seconds: float = 5.0) -> bool:
+    """Return True only when official Manifest/Raw/Font downloads exist, aren't actively writing, and pass SQLite integrity."""
+    dl = gi.downloads_dir
+    if not dl.is_dir():
+        return False
+    for folder in (dl, dl / "Raw", dl / "AssetBundle"):
+        if not folder.is_dir():
+            return False
+        try:
+            for item in folder.iterdir():
+                if item.name.endswith((".downloading", ".tmp", ".part")):
+                    return False
+        except OSError:
+            return False
+
+    manifests = latest_manifests(dl)
+    if not manifests:
+        return False
+
+    targets = current_target_files(gi)
+    for k in ("loc", "card", "field_font", "material_settings", "fonts", "resources", "sharedassets0"):
+        if k not in targets:
+            return False
+
+    now = time.time()
+    for p in [*manifests, targets["loc"], targets["card"], targets["field_font"], targets["material_settings"], targets["fonts"]]:
+        try:
+            if (now - p.stat().st_mtime) < quiet_seconds:
+                return False
+        except OSError:
+            return False
+
+    try:
+        return sqlite_ok(targets["loc"]) and sqlite_ok(targets["card"])
+    except sqlite3.Error:
+        return False
+
+
 def _prompt_user_update(reasons: list[str]) -> bool:
     reason_text = "；".join(reasons)
-    msg = f"检测到《万智牌竞技场》需要更新汉化：\n{reason_text}\n\n是否立即一键自动更新？（更新过程中会显示进度条，完成后自动重开游戏）"
+    msg = (
+        f"检测到《万智牌竞技场》需要更新汉化：\n{reason_text}\n\n"
+        "是否立即一键自动更新？（更新过程中会显示进度条，完成后自动重开游戏；"
+        "若游戏界面正在下载官方补丁，请先等官方下载完成后再点更新）"
+    )
     script = (
         "display dialog "
         + json.dumps(msg, ensure_ascii=False)
@@ -1963,28 +2105,60 @@ def cmd_check_and_prompt(gi: GameInstall, relaunch: bool = False) -> None:
 def cmd_watch(gi: GameInstall) -> None:
     log(f"后台监听已启动：游戏目录={gi.game_dir} ({gi.launcher})")
     checked_pids: set[int] = set()
+    pending_check_since: float | None = None
+    last_manifest_sig: tuple[tuple[str, int, int], ...] = active_manifest_signature(gi.downloads_dir)
+    dismissed_keys: set[tuple] = set()
+
     while True:
         try:
             current = mtga_pids()
             checked_pids &= current
             fresh = current - checked_pids
             if fresh:
-                # Give freshly launched game a moment if downloading Manifest/Raw
-                info = check_update_status(gi, check_remote=True)
-                if info["needs_update"]:
-                    log(f"检测到游戏启动 {sorted(fresh)}，需要更新：{'；'.join(info['reasons'])}")
-                    if _prompt_user_update(info["reasons"]):
-                        subprocess.run(
-                            [str(VENV_PY if VENV_PY.exists() else sys.executable), str(Path(__file__).resolve()), "auto-update", "--relaunch", "--game-dir", str(gi.game_dir)],
-                            check=False,
-                        )
-                        # Mark relaunched PIDs as checked to avoid re-prompting
-                        time.sleep(2.0)
-                        checked_pids |= mtga_pids()
-                        continue
-                else:
-                    log(f"检测到游戏启动 {sorted(fresh)}，汉化已是最新，保持静默")
                 checked_pids |= fresh
+                last_manifest_sig = active_manifest_signature(gi.downloads_dir)
+                pending_check_since = time.monotonic()
+            elif current:
+                cur_sig = active_manifest_signature(gi.downloads_dir)
+                if cur_sig != last_manifest_sig:
+                    log("检测到官方 Manifest 资源清单发生变化，等待下载落盘稳定后再检查汉化...")
+                    last_manifest_sig = cur_sig
+                    pending_check_since = time.monotonic()
+            else:
+                pending_check_since = None
+
+            if current and pending_check_since is not None:
+                elapsed = time.monotonic() - pending_check_since
+                version_changed = game_version(gi) != load_state().get("game_version")
+                min_wait = 12.0 if version_changed else 1.5
+                if elapsed >= min_wait and downloads_settled(gi, quiet_seconds=5.0):
+                    pending_check_since = None
+                    cur_sig = active_manifest_signature(gi.downloads_dir)
+                    info = check_update_status(gi, check_remote=True)
+                    if info["needs_update"]:
+                        key = (info["version"], cur_sig, (info["remote"] or {}).get("sha256"))
+                        if key not in dismissed_keys:
+                            log(f"检测到需要更新汉化：{'；'.join(info['reasons'])}")
+                            if _prompt_user_update(info["reasons"]):
+                                subprocess.run(
+                                    [
+                                        str(VENV_PY if VENV_PY.exists() else sys.executable),
+                                        str(Path(__file__).resolve()),
+                                        "auto-update",
+                                        "--relaunch",
+                                        "--game-dir",
+                                        str(gi.game_dir),
+                                    ],
+                                    check=False,
+                                )
+                                time.sleep(2.0)
+                                checked_pids |= mtga_pids()
+                                last_manifest_sig = active_manifest_signature(gi.downloads_dir)
+                                pending_check_since = None
+                                continue
+                            dismissed_keys.add(key)
+                    else:
+                        log("检测到游戏运行/清单变化，汉化已是最新，保持静默")
         except Exception as exc:
             log(f"后台监听异常：{exc}")
         time.sleep(2.5)
@@ -2049,6 +2223,9 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
             raise SystemExit("无法请求 https://package.lenitatis.com/version.json")
         zip_path = download_remote_zip(remote["url"], remote["sha256"])
 
+        # Verify official card DB starts non-Chinese before patching
+        assert not card_db_looks_chinese(targets["card"]), "expected pristine official card DB before patching"
+
         _run_conversion_pipeline(zip_path, targets, donor_dir, prefab_paths=prefab_dsts, hud=None)
 
         # Assertions
@@ -2056,6 +2233,7 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
         assert looks_chinese(targets["loc"]), "loc looks_chinese failed"
         assert enus_cjk_rows(targets["loc"]) <= ENUS_CJK_LIMIT, "enUS corrupted"
         assert sqlite_ok(targets["card"]), "card quick_check failed"
+        assert card_db_looks_chinese(targets["card"]), "card_db_looks_chinese failed after injection"
         con_c = connect_ro(targets["card"])
         f1_zh = sum(
             1
@@ -2071,7 +2249,13 @@ def cmd_test_pipeline(official_dir: Path, tar_xz_path: Path | None) -> None:
             crc = expected_crc(p.name)
             assert crc is not None
             assert unity_crc(p.read_bytes()) == crc, f"{p.name} CRC mismatch"
-            _ = _unity_load(p)
+            ev_b = _unity_load(p)
+            if key == "field_font":
+                mb_names = {_monobehaviour_name(o) for o in ev_b.objects if o.type.name == "MonoBehaviour"}
+                assert "Font_Default_JP" in mb_names, f"_monobehaviour_name failed on field_font: {mb_names}"
+            elif key == "fonts":
+                mb_names = {_monobehaviour_name(o) for o in ev_b.objects if o.type.name == "MonoBehaviour"}
+                assert "Font_Title_USERNAME" in mb_names, f"_monobehaviour_name failed on fonts: {mb_names}"
 
         env_r = _unity_load(targets["resources"])
         loc_lib_cjk = 0

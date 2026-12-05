@@ -107,7 +107,7 @@ static NSColor *ColorForRarity(NSInteger rarity) {
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"MTGA 简体中文助手"];
 
-    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:@"MTGA 简体中文助手 v1.1.3" action:nil keyEquivalent:@""];
+    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:@"MTGA 简体中文助手 v1.1.4" action:nil keyEquivalent:@""];
     hdr.enabled = NO;
     [menu addItem:hdr];
 

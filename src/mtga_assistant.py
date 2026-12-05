@@ -182,16 +182,21 @@ class CardDBIndex:
     def __init__(self) -> None:
         self.db_path: Path | None = None
         self.db_mtime: float = 0.0
+        self._last_find_ts: float = 0.0
         self.by_grp_id: dict[int, dict] = {}
         self.zh_to_en: dict[str, str] = {}
         self.en_to_zh: dict[str, str] = {}
         self.en_canonical: dict[str, str] = {}
 
     def _find_db_path(self) -> Path | None:
+        now = time.monotonic()
+        if self.db_path and self.db_path.is_file() and (now - self._last_find_ts) < 3.0:
+            return self.db_path
         try:
             gi = core.resolve_game(interactive=False)
             p = core.resolve_manifest_file(gi.downloads_dir, "Raw", "Raw_CardDatabase_")
             if p and p.is_file():
+                self._last_find_ts = now
                 return p
         except SystemExit:
             pass
