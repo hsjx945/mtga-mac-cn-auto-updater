@@ -65,7 +65,7 @@ static NSColor *ColorForRarity(NSInteger rarity) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     self.config = [@{
-        @"show_card_meta": @NO,
+        @"show_card_meta": @YES,
         @"show_card_memo": @NO,
         @"draft_overlay_enabled": @YES,
         @"draft_advanced_rating": @YES,
@@ -107,7 +107,7 @@ static NSColor *ColorForRarity(NSInteger rarity) {
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"MTGA 简体中文助手"];
 
-    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:@"MTGA 简体中文助手 v1.1.0" action:nil keyEquivalent:@""];
+    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:@"MTGA 简体中文助手 v1.1.1" action:nil keyEquivalent:@""];
     hdr.enabled = NO;
     [menu addItem:hdr];
 
